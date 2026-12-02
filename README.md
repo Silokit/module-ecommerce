@@ -132,6 +132,20 @@ order closes its escrow (refused while a funding outcome is unknown). New orders
 Sniffer Dog for order velocity, and a block refuses the order. The database keeps totals equal to
 their lines, line totals equal to quantity x price, lines immutable, and only contract transitions.
 
+## Gate 2 proof tests (contracts `conformance/proof-tests.yaml`)
+
+| Proof test | Status |
+| --- | --- |
+| PT05 duplicate webhooks, PT06 unbalanced Ledger, PT07 invalid escrow transitions, PT13 forged webhook routing, PT15 concurrent spending, PT18 partial settlement, PT20 unknown outcomes | Met here, each with tests shown to fail when the safeguard is removed |
+| PT12 secret exposure | Met in `module-security` |
+| PT04 duplicate orders, PT17 concurrent duplicate requests | Protected by unique constraints; not yet proven with idempotency keys and concurrent requests |
+| PT08 unauthorized refunds denied and audited | Denial tested; auditing needs Core's real Authorizer (Gate 2 acceptance test in `module-core`) |
+| PT21 withdrawal without evidence denied | Not built (withdrawals) |
+| PT22 restore and reconciliation before payouts resume | Not built (Core's `FinancialRecovery` implementation) |
+| PT19 chargebacks preserve history | Blocked on the BDFL decision on F3 |
+
+Gate 2 also lists fees, which wait for F2.
+
 ## Not built yet
 
 Withdrawable balances and withdrawals (6.7), refunds of unallocated funds, settlement and provider
