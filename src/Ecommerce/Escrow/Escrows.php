@@ -376,6 +376,14 @@ final class Escrows
             throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for a different leg.');
         }
         [$row, $engine] = $this->load($tx, $escrowId);
+        // A concurrent request with the same key may have committed while this one waited for the escrow lock (PT17).
+        $existing = $this->legByKey($tx, $escrowId, $key);
+        if ($existing !== null) {
+            if ($existing['kind'] === $kind && $existing['gross'] === $amount->toContract() && $existing['authorization']['evidence_id'] === $command['evidence_id']) {
+                return $existing;
+            }
+            throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for a different leg.');
+        }
         if ($command['expected_version'] !== (int) $row['version']) {
             throw new SiloKitException(ErrorCode::ConcurrencyConflict, 'The escrow changed; reload it and retry.');
         }

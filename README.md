@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 82, including 48 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
+Tests: 86, including 52 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -167,7 +167,7 @@ of damage is found on its own.
 | --- | --- |
 | PT05 duplicate webhooks, PT06 unbalanced Ledger, PT07 invalid escrow transitions, PT13 forged webhook routing, PT15 concurrent spending, PT18 partial settlement, PT20 unknown outcomes | Met here, each with tests shown to fail when the safeguard is removed |
 | PT12 secret exposure | Met in `module-security` |
-| PT04 duplicate orders, PT17 concurrent duplicate requests | Protected by unique constraints; not yet proven with idempotency keys and concurrent requests |
+| PT04 duplicate orders, PT17 concurrent duplicate requests | Met: six processes sending the same order, withdrawal or release with the same idempotency key at the same instant all get the same result, and the effect happens once (requests are serialized on the key; a reused key with a different request is a conflict) |
 | PT08 unauthorized refunds denied and audited | Denial tested; auditing needs Core's real Authorizer (Gate 2 acceptance test in `module-core`) |
 | PT21 withdrawal without evidence denied | Met: every missing or contradicted piece of withdrawal evidence is refused, with nothing reserved |
 | PT22 restore and reconciliation before payouts resume | Reconciliation built here (`Reconciler`); proven end to end with Core's restore in the Gate 2 acceptance test (next) |

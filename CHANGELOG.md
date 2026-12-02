@@ -2,6 +2,9 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Duplicate requests (silo migration 0009): orders take an idempotency key (`Orders::create(..., $key)`),
+  same-key requests are serialized for orders and withdrawals, legs re-check their key after the
+  escrow lock. PT04 and PT17 proven with six concurrent processes. 86 tests.
 - Withdrawals (silo migration 0008): `Payouts::request/submit/outcome/cancel`, withdrawal evidence,
   reconciled-funds check against our own runs, recovery pause, submission before the provider call;
   reconciliation reports unknown payouts. PT21. 82 tests.

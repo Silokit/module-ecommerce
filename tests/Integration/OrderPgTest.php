@@ -125,9 +125,10 @@ final class OrderPgTest extends PgTestCase implements FreezeCheck, WebhookSecret
         return $this->as($this->seller, fn ($tx, $who) => $this->orders->createProduct($tx, $who, 'Vetkoek box', Money::of($minor, $currency)))['product_id'];
     }
 
-    private function order(array $lines): array
+    private function order(array $lines, ?string $key = null): array
     {
-        return $this->as($this->buyer, fn ($tx, $who) => $this->orders->create($tx, $who, ['seller_persona_id' => $this->seller->principal->personaId->value, 'lines' => $lines]));
+        return $this->as($this->buyer, fn ($tx, $who) => $this->orders->create($tx, $who, ['seller_persona_id' => $this->seller->principal->personaId->value, 'lines' => $lines],
+            IdempotencyKey::of($key ?? bin2hex(random_bytes(10)))));
     }
 
     private function id(array $order): Id
@@ -224,9 +225,21 @@ final class OrderPgTest extends PgTestCase implements FreezeCheck, WebhookSecret
         $huge = $this->product(999_999_999_999_999);
         self::assertSame('VALIDATION_FAILED', self::code(fn () => $this->order([['product_id' => $huge, 'quantity' => 100000]])), 'no overflow');
         self::assertSame('VALIDATION_FAILED', self::code(fn () => $this->as($this->buyer, fn ($tx, $who) => $this->orders->create($tx, $who,
-            ['seller_persona_id' => $this->buyer->principal->personaId->value, 'lines' => [['product_id' => $p, 'quantity' => 1]]]))), 'no buying from yourself');
+            ['seller_persona_id' => $this->buyer->principal->personaId->value, 'lines' => [['product_id' => $p, 'quantity' => 1]]], IdempotencyKey::of('self-order-0000001')))), 'no buying from yourself');
         $this->signal = SignalDecision::Block;
         self::assertSame('RATE_LIMITED', self::code(fn () => $this->order([['product_id' => $p, 'quantity' => 1]])));
+    }
+
+    /** PT04 */
+    public function testADuplicateOrderRequestIsTheSameOrder(): void
+    {
+        $p = $this->product(1000);
+        $first = $this->order([['product_id' => $p, 'quantity' => 2]], 'order-key-00000001');
+        self::assertSame($first, $this->order([['product_id' => $p, 'quantity' => 2]], 'order-key-00000001'));
+        self::assertSame('IDEMPOTENCY_CONFLICT', self::code(fn () => $this->order([['product_id' => $p, 'quantity' => 3]], 'order-key-00000001')));
+        self::assertSame(1, (int) self::$admin->query("SELECT count(*) FROM ecommerce_orders WHERE buyer_persona_id = '{$first['buyer_persona_id']}'")->fetchColumn());
+        self::assertSame(['order_created account,ip,device'], $this->signalled, 'reported to Sniffer Dog once');
+        self::assertNotSame($first['order_id'], $this->order([['product_id' => $p, 'quantity' => 2]], 'order-key-00000002')['order_id'], 'a new key is a new order');
     }
 
     public function testTheDatabaseKeepsOrdersHonest(): void

@@ -67,6 +67,9 @@ final class Payouts
         }
         $walletId = Id::of(IdType::Wallet, $request['wallet_id']);
         $amount = Money::fromContract($request['amount']);
+        // Concurrent requests with the same key are serialized here, so the second finds the first's payout (PT17).
+        $tx->connection()->prepare("SELECT pg_advisory_xact_lock(hashtextextended('silokit.payout:' || :w || ':' || :k, 0))")
+            ->execute(['w' => $walletId->value, 'k' => $key->hash()]);
         $existing = $this->byKey($tx, $walletId, $key);
         if ($existing !== null) {
             if ($existing['amount'] === $amount->toContract() && $existing['destination_ref'] === $request['destination_ref']) {

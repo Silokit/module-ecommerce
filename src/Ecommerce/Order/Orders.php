@@ -15,6 +15,7 @@ use SiloKit\Contracts\Identifier\Id;
 use SiloKit\Contracts\Identifier\IdType;
 use SiloKit\Contracts\Idempotency\IdempotencyKey;
 use SiloKit\Contracts\Idempotency\Scope;
+use SiloKit\Contracts\Json\CanonicalJson;
 use SiloKit\Contracts\Money\Money;
 use SiloKit\Contracts\Policy\Authorization;
 use SiloKit\Contracts\Policy\PolicyRequest;
@@ -71,10 +72,14 @@ final class Orders implements FundingListener
     }
 
     /**
+     * Idempotent (proof test PT04): the same buyer, key and request return the order already placed, even
+     * when the requests race (they are serialized on the key); the same key with a different request is
+     * a conflict.
+     *
      * @param array{seller_persona_id: string, lines: list<array{product_id: string, quantity: int}>} $request contracts order/create-request
      * @return array<string, mixed> contracts order/order
      */
-    public function create(WorkTransaction $tx, SiloContext $buyer, array $request): array
+    public function create(WorkTransaction $tx, SiloContext $buyer, array $request, IdempotencyKey $key): array
     {
         $buyerId = $buyer->principal->personaId ?? throw new SiloKitException(ErrorCode::PolicyDenied, 'Orders are placed by people.');
         $keys = array_keys($request);
@@ -88,6 +93,18 @@ final class Orders implements FundingListener
             throw ContractViolation::validation('Buyer and seller differ.');
         }
         $this->authorization->authorize(new PolicyRequest($buyer, 'CREATE', 'order', null, ['seller_persona_id' => $seller->value]), sensitive: true);
+        $requestHash = 'sha256:' . hash('sha256', CanonicalJson::encode($request));
+        $tx->connection()->prepare("SELECT pg_advisory_xact_lock(hashtextextended('silokit.order:' || :b || ':' || :k, 0))")
+            ->execute(['b' => $buyerId->value, 'k' => $key->hash()]);
+        $prior = $tx->connection()->prepare('SELECT order_id, request_hash FROM ecommerce_orders WHERE buyer_persona_id = :b AND idempotency_key_hash = :k');
+        $prior->execute(['b' => $buyerId->value, 'k' => $key->hash()]);
+        if (($found = $prior->fetch(\PDO::FETCH_ASSOC)) !== false) {
+            if ($found['request_hash'] !== $requestHash) {
+                throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for a different order.');
+            }
+
+            return $this->order($tx, Id::of(IdType::Order, $found['order_id'])); // the same request: the same order
+        }
 
         $lines = [];
         $total = null;
@@ -113,8 +130,9 @@ final class Orders implements FundingListener
 
         $id = Id::generate(IdType::Order)->value;
         $pdo = $tx->connection();
-        $pdo->prepare('INSERT INTO ecommerce_orders (order_id, buyer_persona_id, seller_persona_id, total_minor, currency) VALUES (:id, :b, :s, :t, :c)')
-            ->execute(['id' => $id, 'b' => $buyerId->value, 's' => $seller->value, 't' => (string) $total->minor, 'c' => $total->currency->code]);
+        $pdo->prepare('INSERT INTO ecommerce_orders (order_id, buyer_persona_id, seller_persona_id, total_minor, currency, idempotency_key_hash, request_hash)
+            VALUES (:id, :b, :s, :t, :c, :k, :r)')->execute(['id' => $id, 'b' => $buyerId->value, 's' => $seller->value, 't' => (string) $total->minor,
+            'c' => $total->currency->code, 'k' => $key->hash(), 'r' => $requestHash]);
         $insert = $pdo->prepare('INSERT INTO ecommerce_order_lines (order_id, line_no, product_id, quantity, unit_price_minor, line_total_minor, currency)
             VALUES (:o, :n, :p, :q, :u, :t, :c)');
         foreach ($lines as $i => [$productId, $quantity, $unit, $lineTotal]) {
