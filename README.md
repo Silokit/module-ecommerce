@@ -168,12 +168,15 @@ of damage is found on its own.
 | PT05 duplicate webhooks, PT06 unbalanced Ledger, PT07 invalid escrow transitions, PT13 forged webhook routing, PT15 concurrent spending, PT18 partial settlement, PT20 unknown outcomes | Met here, each with tests shown to fail when the safeguard is removed |
 | PT12 secret exposure | Met in `module-security` |
 | PT04 duplicate orders, PT17 concurrent duplicate requests | Met: six processes sending the same order, withdrawal or release with the same idempotency key at the same instant all get the same result, and the effect happens once (requests are serialized on the key; a reused key with a different request is a conflict) |
-| PT08 unauthorized refunds denied and audited | Denial tested; auditing needs Core's real Authorizer (Gate 2 acceptance test in `module-core`) |
+| PT08 unauthorized refunds denied and audited | Met in Core's Gate 2 acceptance test, with Core's real Authorizer and stored Policy |
 | PT21 withdrawal without evidence denied | Met: every missing or contradicted piece of withdrawal evidence is refused, with nothing reserved |
-| PT22 restore and reconciliation before payouts resume | Reconciliation built here (`Reconciler`); proven end to end with Core's restore in the Gate 2 acceptance test (next) |
+| PT22 restore and reconciliation before payouts resume | Met: Core's restore keeps money off until `Reconciler` passes, then `resumeMoney()` re-enables it (Core's Gate 2 acceptance test) |
 | PT19 chargebacks preserve history | Blocked on the BDFL decision on F3 |
 
-Gate 2 also lists fees, which wait for F2.
+**Gate 2 acceptance** ("a complete simulated transaction passes financial invariants, including
+concurrency, duplicate webhook, partial settlement and recovery tests") passes in `module-core`'s
+`Gate2AcceptancePgTest`. Gate 2 also lists fees, which wait for F2, and chargebacks (PT19) wait
+for F3.
 
 ## Not built yet
 
