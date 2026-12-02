@@ -29,13 +29,31 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 12, including 7 against PostgreSQL 16 as a non-superuser role. Every database safeguard and
+Tests: 17, including 12 against PostgreSQL 16 as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
+## Built so far: wallets (spec 6.4, 6.9; proof test PT15)
+
+A wallet is a persona's pair of Ledger liability accounts, available and reserved, one per currency.
+
+| Guarantee | Enforced by |
+| --- | --- |
+| Concurrent spending can't overdraw or double-reserve (PT15): eight processes reserving 300 at the same instant from 1000 get exactly three reservations | Row lock on the authorization balance, **and** the database: spendable never goes below zero, so even code that skips `reserve()` can't overdraw |
+| The authorization balance always agrees with the Ledger | It changes only through Ledger postings (trigger, same transaction); a direct `UPDATE` is refused; `discrepancies()` reconciles |
+| Reserve, release and consume each post their own journal, and a reservation settles once | Code, and the database: a reservation must point to its own reserving journal for that wallet and amount, and a settlement to its own settling journal, posted in the same transaction |
+| A frozen wallet can't spend; if freezes can't be checked, it can't spend either | Contracts `FreezeCheck` / `FreezeGuard` (implemented by `module-security`), failing closed |
+| Projections never authorize anything; a frozen or unverifiable wallet shows its balance as frozen | `projection()` reads the Ledger and reports `reconciled` or `discrepancy` |
+| A retried reservation is the same reservation; a different amount or wallet for the operation is `IDEMPOTENCY_CONFLICT` | Code, and the Ledger's one-journal-per-transaction rule |
+
+A reservation whose external outcome is unknown stays active (spec 6.5.4): only the caller, once the
+outcome is verified, releases or consumes it. `blocked` and `shortfall` stay zero until F3
+(chargebacks) is decided. Withdrawable balances need settlement evidence (spec 6.7) and come with
+payments.
+
 ## Not built yet
 
-Wallet projections and reservations with balance-row locking (6.4, 6.9), escrow (6.5), payment
+Withdrawable balances and withdrawals (6.7), escrow (6.5), payment
 orchestration and test provider adapters (6.1, 6.7), orders and catalogue, fees and splits, and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).

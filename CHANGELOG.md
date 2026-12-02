@@ -2,6 +2,11 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Wallets (silo migration 0002): `Wallets::open/reserve/release/consume/projection/discrepancies`.
+  Authorization balances follow the Ledger by trigger and can't go below zero; reservations are bound
+  to their journals by the database; freezes checked, failing closed. PT15 shown with eight concurrent
+  processes. A test found that a reservation could be marked settled without a settling journal; the
+  database now refuses it. 17 tests.
 - Repository created (build step 4, in parallel with security under D28).
 - Ledger: accounts, journals and lines (silo migration 0001), `JournalCommand` (contracts
   post-journal-command), `Ledger::openAccount/post/reverse/journal/balances`. Atomic with Audit and

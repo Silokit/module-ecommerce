@@ -1,6 +1,6 @@
 ---
 name: silokit-module-ecommerce
-description: Use when code records money: posting or reversing ledger journals, opening ledger accounts, or reading balances.
+description: Use when code records or spends money: ledger journals and accounts, wallets, reservations, balances.
 ---
 
 1. Do money work inside `SiloWork::run($context, fn (WorkTransaction $tx) => …)`, so the journal,
@@ -13,3 +13,6 @@ description: Use when code records money: posting or reversing ledger journals, 
 4. Never update or delete ledger rows. Correct with `Ledger::reverse()`, once per journal.
 5. Authorize the money movement under Policy before posting; the Ledger doesn't decide who may move
    money.
+6. To spend from a wallet, `Wallets::reserve($tx, $context, $walletId, $amount, $operationId)` first,
+   then call the provider outside the transaction, then `consume()` (money left) or `release()` (it
+   didn't). If the provider's answer is unknown, leave the reservation active until it's verified.

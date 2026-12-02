@@ -10,6 +10,11 @@
       "id": "ecommerce.ledger",
       "extension_contract": "SiloKit\\Ecommerce\\Ledger\\Ledger",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.wallets",
+      "extension_contract": "SiloKit\\Ecommerce\\Wallet\\Wallets",
+      "extension_contract_version": "0.1.0"
     }
   ],
   "permissions": {
