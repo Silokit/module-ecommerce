@@ -197,7 +197,7 @@ final class Payouts
     private function recentlyReconciled(WorkTransaction $tx): bool
     {
         $latest = $tx->connection()->query("SELECT DISTINCT ON (type) type, status, completed_at FROM ecommerce_reconciliation_runs
-            WHERE type IN ('ledger_integrity', 'wallet_projection', 'escrow', 'provider') ORDER BY type, completed_at DESC")->fetchAll(\PDO::FETCH_ASSOC);
+            WHERE type IN ('ledger_integrity', 'wallet_projection', 'escrow', 'provider') ORDER BY type, recorded_seq DESC")->fetchAll(\PDO::FETCH_ASSOC);
         $since = $this->clock->now()->value->modify('-' . self::RECONCILED_WITHIN_SECONDS . ' seconds');
 
         return \count($latest) === 4 && array_filter($latest, static fn (array $r): bool => $r['status'] !== 'passed'

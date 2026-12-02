@@ -172,6 +172,7 @@ final class PayoutPgTest extends PgTestCase implements FreezeCheck, RecoveryPaus
         self::assertSame('EVIDENCE_INSUFFICIENT', self::code(fn () => $this->withdraw(1000)), 'the evidence says reconciled; our latest run says otherwise');
         self::$admin->exec("BEGIN; SET LOCAL session_replication_role = replica; UPDATE ecommerce_authorization_balances SET spendable = spendable - 1 WHERE account_id = '{$this->wallet['available_account_id']}'; COMMIT;");
         $this->reconciler->run(Fixture::context($this->owner->siloId->value, ['reconciler']));
+        self::assertSame('reserved', $this->withdraw(1000)['status'], 'the latest run counts, even when it completed at the same instant as a failed one');
         self::$clock->now = self::$clock->now->modify('+2 days');
         self::assertSame('EVIDENCE_INSUFFICIENT', self::code(fn () => $this->withdraw(1000)), 'a stale reconciliation is not good enough');
         $this->reconciler->run(Fixture::context($this->owner->siloId->value, ['reconciler']));

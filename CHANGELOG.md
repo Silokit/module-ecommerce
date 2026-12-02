@@ -2,6 +2,9 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Fix: "the latest reconciliation run" is now the latest recorded (silo migration 0010,
+  `recorded_seq`), not the latest `completed_at`: runs finishing at the same instant could make a
+  withdrawal see an older failed run. Found by Core's Gate 2 acceptance test.
 - Duplicate requests (silo migration 0009): orders take an idempotency key (`Orders::create(..., $key)`),
   same-key requests are serialized for orders and withdrawals, legs re-check their key after the
   escrow lock. PT04 and PT17 proven with six concurrent processes. 86 tests.
