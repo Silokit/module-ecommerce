@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 17, including 12 against PostgreSQL 16 as a non-superuser role. Every database safeguard and
+Tests: 46, including 12 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -51,9 +51,29 @@ outcome is verified, releases or consumes it. `blocked` and `shortfall` stay zer
 (chargebacks) is decided. Withdrawable balances need settlement evidence (spec 6.7) and come with
 payments.
 
+## Built so far: the escrow engine (spec 6.5)
+
+`Escrow\EscrowState` holds an Escrow's state, amounts and settlement legs, without storage yet. It
+passes the contracts' escrow conformance scenarios step by step.
+
+- Every state change must be an **approved** transition of the contracts escrow machine. Proposed
+  ones (F3 chargebacks) are refused.
+- After every change: funded = held + released + refunded; nothing is negative; money in flight
+  never exceeds what is held. A failed step changes nothing.
+- A leg can't exceed the unsubmitted held amount. While any leg's outcome is unknown, nothing else
+  moves (6.5.4). A leg id is never reused, and a duplicate success callback is refused, so nothing is
+  paid twice.
+- Disputes during an in-flight leg need confirmation it was cancelled or never submitted. A withdrawn
+  dispute returns to HELD (F9).
+- Late money after cancellation or expiry is reported as unallocated, and the Escrow doesn't reopen
+  (6.5.5).
+- **Awaiting BDFL decisions:** leg fees (F2) are refused until fee collection is decided, and
+  chargebacks (F3) aren't modelled. The 7 scenarios tagged F2 or F3 are checked to be refused at
+  exactly the step that needs them; no approved scenario is skipped.
+
 ## Not built yet
 
-Withdrawable balances and withdrawals (6.7), escrow (6.5), payment
+Withdrawable balances and withdrawals (6.7), escrow storage with its Ledger journals, evidence and Policy (6.5, 6.7), payment
 orchestration and test provider adapters (6.1, 6.7), orders and catalogue, fees and splits, and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).

@@ -2,6 +2,10 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Escrow engine (`EscrowState`): contracts escrow machine, amounts invariant, legs, disputes (F9),
+  late funding as unallocated. All 21 escrow conformance scenarios: 14 approved ones pass, 7 F2/F3
+  ones are refused at the step that needs the undecided proposal. Mutation testing found that a
+  reused leg id was untested (it would overwrite a settled leg); now covered.
 - Wallets (silo migration 0002): `Wallets::open/reserve/release/consume/projection/discrepancies`.
   Authorization balances follow the Ledger by trigger and can't go below zero; reservations are bound
   to their journals by the database; freezes checked, failing closed. PT15 shown with eight concurrent
