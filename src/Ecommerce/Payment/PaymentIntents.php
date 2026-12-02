@@ -19,6 +19,7 @@ use SiloKit\Contracts\Policy\PolicyRequest;
 use SiloKit\Contracts\Time\Clock;
 use SiloKit\Contracts\Time\Timestamp;
 use SiloKit\Ecommerce\Escrow\Escrows;
+use SiloKit\Ecommerce\Escrow\FundingListener;
 
 /**
  * Payment intents (spec 6.1, 6.7; contracts payment/intent and its machine). An intent collects the
@@ -35,6 +36,7 @@ final class PaymentIntents
         private readonly Escrows $escrows,
         private readonly Authorization $authorization,
         private readonly Clock $clock,
+        private readonly ?FundingListener $listener = null,
     ) {
     }
 
@@ -120,7 +122,10 @@ final class PaymentIntents
                     $this->transition($tx, $actor, $row, 'verified', ['settlement_status' => 'collected']);
                 }
                 // Funds the escrow; for a closed intent or escrow the money becomes unallocated (6.5.5).
-                $this->escrows->verifyFunding($tx, $actor, $this->evidence($actor, $row, $status, $amount, $decision->decisionId->value, $auditId));
+                $funded = $this->escrows->verifyFunding($tx, $actor, $this->evidence($actor, $row, $status, $amount, $decision->decisionId->value, $auditId));
+                if (!$funded['unallocated']) {
+                    $this->listener?->funded($tx, $actor, $row['escrow_id']); // e.g. the order becomes paid, in this transaction
+                }
                 break;
             case 'failed':
                 if ($open) {

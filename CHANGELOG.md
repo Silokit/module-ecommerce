@@ -2,6 +2,9 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Orders (silo migration 0006): products, orders, checkout to escrow, paid on verified funding
+  (`FundingListener`), ship, deliver, confirm releases the escrow, cancel, settle. End-to-end test from
+  catalogue to completion through the test provider. 67 tests.
 - Payments (silo migration 0005): `PaymentIntents` (test mode only), `Webhooks` (spec 3.4.1 checks,
   quarantine, deduplication, Sniffer Dog reporting), `ProviderAdapter`, `TestProvider`. Webhooks only
   request verification; the provider's API confirms collection and funds the escrow. Found while

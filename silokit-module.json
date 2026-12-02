@@ -25,6 +25,11 @@
       "id": "ecommerce.payments",
       "extension_contract": "SiloKit\\Ecommerce\\Payment\\PaymentIntents",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.orders",
+      "extension_contract": "SiloKit\\Ecommerce\\Order\\Orders",
+      "extension_contract_version": "0.1.0"
     }
   ],
   "permissions": {
@@ -35,7 +40,10 @@
     ],
     "actions": [
       "APPROVE",
+      "CANCEL",
+      "CONFIRM",
       "CREATE",
+      "DELIVER",
       "DISPUTE",
       "OPEN_ACCOUNT",
       "POST_JOURNAL",
@@ -43,6 +51,7 @@
       "REFUND",
       "RELEASE",
       "REVERSE_JOURNAL",
+      "SHIP",
       "WITHDRAW_DISPUTE"
     ]
   },
@@ -54,7 +63,10 @@
       "EscrowRefunded",
       "EscrowLegOutcomeUnknown",
       "DisputeOpened",
-      "DisputeWithdrawn"
+      "DisputeWithdrawn",
+      "OrderCreated",
+      "OrderDelivered",
+      "OrderConfirmed"
     ],
     "subscribes": []
   },

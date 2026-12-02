@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 63, including 29 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
+Tests: 67, including 33 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -120,10 +120,22 @@ refused (`REAL_MONEY_BLOCKED`) and the database has no live mode (spec 19). `Tes
 only adapter: HMAC-signed webhooks, a 5-minute replay window, no network, and an in-memory "API"
 for tests. Raw webhook bodies aren't stored, only their digest.
 
+## Built so far: orders (contracts order/*, order machine)
+
+`Order\Orders`: products, then orders whose prices and totals come from the catalogue, never the
+buyer (integer arithmetic with an overflow guard). Checkout opens the order's escrow (buyer pays,
+seller is paid). The order becomes **paid only when its escrow holds the verified total**: payment
+verification tells the order in the same transaction, and the database refuses `paid` otherwise. The
+buyer confirming delivery releases the escrow to the seller's wallet with `delivery_confirmed`
+evidence, and the order completes; a full refund cancels a paid order. Before payment, cancelling an
+order closes its escrow (refused while a funding outcome is unknown). New orders are reported to
+Sniffer Dog for order velocity, and a block refuses the order. The database keeps totals equal to
+their lines, line totals equal to quantity x price, lines immutable, and only contract transitions.
+
 ## Not built yet
 
 Withdrawable balances and withdrawals (6.7), refunds of unallocated funds, settlement and provider
-reconciliation runs (6.1, 12.2.2), the Hub side of webhook routing (Core), orders and catalogue, fees and splits, and the
+reconciliation runs (6.1, 12.2.2), the Hub side of webhook routing (Core), fees and splits (F2), and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).
 
