@@ -30,6 +30,11 @@
       "id": "ecommerce.orders",
       "extension_contract": "SiloKit\\Ecommerce\\Order\\Orders",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.reconciliation",
+      "extension_contract": "SiloKit\\Contracts\\Recovery\\FinancialRecovery",
+      "extension_contract_version": "0.1.0"
     }
   ],
   "permissions": {
@@ -48,6 +53,7 @@
       "OPEN_ACCOUNT",
       "POST_JOURNAL",
       "RECEIVE_WEBHOOK",
+      "RECONCILE",
       "REFUND",
       "RELEASE",
       "REVERSE_JOURNAL",

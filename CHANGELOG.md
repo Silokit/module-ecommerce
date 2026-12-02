@@ -2,6 +2,8 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Reconciliation (silo migration 0007): `Reconciler` (ledger integrity, wallet projection, escrow,
+  provider), recorded runs, contracts `FinancialRecovery` for Core's restore. 76 tests.
 - Orders (silo migration 0006): products, orders, checkout to escrow, paid on verified funding
   (`FundingListener`), ship, deliver, confirm releases the escrow, cancel, settle. End-to-end test from
   catalogue to completion through the test provider. 67 tests.
