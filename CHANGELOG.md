@@ -2,6 +2,9 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Withdrawals (silo migration 0008): `Payouts::request/submit/outcome/cancel`, withdrawal evidence,
+  reconciled-funds check against our own runs, recovery pause, submission before the provider call;
+  reconciliation reports unknown payouts. PT21. 82 tests.
 - Reconciliation (silo migration 0007): `Reconciler` (ledger integrity, wallet projection, escrow,
   provider), recorded runs, contracts `FinancialRecovery` for Core's restore. 76 tests.
 - Orders (silo migration 0006): products, orders, checkout to escrow, paid on verified funding

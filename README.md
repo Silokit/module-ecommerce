@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 76, including 42 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
+Tests: 82, including 48 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -132,6 +132,19 @@ order closes its escrow (refused while a funding outcome is unknown). New orders
 Sniffer Dog for order velocity, and a block refuses the order. The database keeps totals equal to
 their lines, line totals equal to quantity x price, lines immutable, and only contract transitions.
 
+## Built so far: withdrawals (spec 6.7 "Withdraw", 6.9)
+
+`Payment\Payouts`, test mode only. A withdrawal needs Policy (`WITHDRAW` on `payout`), no recovery
+pause (contracts `RecoveryPause`, failing closed), withdrawal evidence (settled and reconciled funds,
+a verified destination matching the request, no hold or freeze, KYC/AML passed or not applicable,
+with its basis), and enough in the wallet: the amount is **reserved**, so concurrent withdrawals
+can't overdraw. "Funds reconciled" is checked against this module's own reconciliation runs (all four
+latest runs passed within a day), not taken on trust. A payout is marked submitted **before** the
+provider is called, with freezes checked again, so a retry or a crash can't send it twice; its outcome
+consumes the reservation into payout clearing (`PayoutCompleted`) or releases it. An unknown outcome
+keeps the money reserved, and reconciliation keeps money off until it's resolved. The database keeps
+each payout and its reservation in agreement at COMMIT, and never lets evidence be reused.
+
 ## Built so far: reconciliation and recovery (spec 6.4, 12.2.2)
 
 `Reconciliation\Reconciler` runs and records the contract's reconciliation runs:
@@ -156,7 +169,7 @@ of damage is found on its own.
 | PT12 secret exposure | Met in `module-security` |
 | PT04 duplicate orders, PT17 concurrent duplicate requests | Protected by unique constraints; not yet proven with idempotency keys and concurrent requests |
 | PT08 unauthorized refunds denied and audited | Denial tested; auditing needs Core's real Authorizer (Gate 2 acceptance test in `module-core`) |
-| PT21 withdrawal without evidence denied | Not built (withdrawals) |
+| PT21 withdrawal without evidence denied | Met: every missing or contradicted piece of withdrawal evidence is refused, with nothing reserved |
 | PT22 restore and reconciliation before payouts resume | Reconciliation built here (`Reconciler`); proven end to end with Core's restore in the Gate 2 acceptance test (next) |
 | PT19 chargebacks preserve history | Blocked on the BDFL decision on F3 |
 
@@ -164,7 +177,7 @@ Gate 2 also lists fees, which wait for F2.
 
 ## Not built yet
 
-Withdrawable balances and withdrawals (6.7), refunds of unallocated funds, settlement status, the Hub side of webhook routing (Core), fees and splits (F2), and the
+Refunds of unallocated funds, settlement status, Core's `RecoveryPause` implementation, the Hub side of webhook routing (Core), fees and splits (F2), and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).
 

@@ -35,6 +35,11 @@
       "id": "ecommerce.reconciliation",
       "extension_contract": "SiloKit\\Contracts\\Recovery\\FinancialRecovery",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.payouts",
+      "extension_contract": "SiloKit\\Ecommerce\\Payment\\Payouts",
+      "extension_contract_version": "0.1.0"
     }
   ],
   "permissions": {
@@ -58,6 +63,7 @@
       "RELEASE",
       "REVERSE_JOURNAL",
       "SHIP",
+      "WITHDRAW",
       "WITHDRAW_DISPUTE"
     ]
   },
@@ -72,7 +78,9 @@
       "DisputeWithdrawn",
       "OrderCreated",
       "OrderDelivered",
-      "OrderConfirmed"
+      "OrderConfirmed",
+      "PayoutRequested",
+      "PayoutCompleted"
     ],
     "subscribes": []
   },

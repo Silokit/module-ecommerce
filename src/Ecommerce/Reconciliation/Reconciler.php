@@ -23,7 +23,7 @@ use SiloKit\Ecommerce\Wallet\Wallets;
  * exactly mirrors its original), wallet_projection (authorization balances equal the Ledger), escrow
  * (each escrow equals its Ledger accounts and open legs) and provider (each verified collection is
  * confirmed again by the provider's API; unknown outcomes are retried, and any that stay unknown, or a
- * refund leg whose outcome is unknown, are discrepancies). Every run is recorded and audited.
+ * refund leg or payout whose outcome is unknown, are discrepancies). Every run is recorded and audited.
  *
  * As Core's FinancialRecovery, it gates money after a restore: payouts and releases stay off until all
  * pass. Anything that can't be computed counts as failed.
@@ -142,7 +142,8 @@ final class Reconciler implements FinancialRecovery
         [$intents, $legs] = $this->work->run($context, fn (WorkTransaction $tx): array => [
             $tx->connection()->query("SELECT payment_intent_id, provider, provider_account_id, provider_reference, status, amount_minor::text AS amount, currency
                 FROM ecommerce_payment_intents WHERE status IN ('verified', 'unknown') ORDER BY payment_intent_id")->fetchAll(\PDO::FETCH_ASSOC),
-            $tx->connection()->query("SELECT escrow_leg_id FROM ecommerce_escrow_legs WHERE status = 'unknown' ORDER BY escrow_leg_id")->fetchAll(\PDO::FETCH_COLUMN),
+            $tx->connection()->query("SELECT escrow_leg_id FROM ecommerce_escrow_legs WHERE status = 'unknown'
+                UNION ALL SELECT payout_id FROM ecommerce_payouts WHERE status = 'unknown' ORDER BY 1")->fetchAll(\PDO::FETCH_COLUMN),
         ]);
         $out = [];
         foreach ($intents as $i) {
@@ -170,7 +171,8 @@ final class Reconciler implements FinancialRecovery
             }
         }
         foreach ($legs as $leg) {
-            $out[] = ['reference' => $leg, 'description' => 'A refund leg\'s provider outcome is unknown', 'expected' => null, 'actual' => null];
+            $out[] = ['reference' => $leg, 'description' => str_starts_with($leg, 'pot_') ? 'A payout\'s provider outcome is unknown'
+                : 'A refund leg\'s provider outcome is unknown', 'expected' => null, 'actual' => null];
         }
 
         return $out;

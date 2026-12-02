@@ -12,7 +12,7 @@ use SiloKit\Contracts\Money\Money;
 use SiloKit\Contracts\Time\Timestamp;
 
 /**
- * Money-movement evidence (spec 6.7; contracts payment/evidence-fund|release|refund). Exact shape,
+ * Money-movement evidence (spec 6.7; contracts payment/evidence-funding|release|refund|withdrawal). Exact shape,
  * every must-be-true check true, from an accepted source (a webhook signature or an uploaded proof is
  * never one), in this Silo. Manual evidence needs an independent approver who isn't the submitter, and
  * never overrides an unresolved provider outcome. Matching the evidence to the Escrow (amount, intent,
@@ -33,11 +33,14 @@ final class Evidence
         'refund' => [['payment_intent_id', 'source_funds', 'original_collection_verified', 'sufficient_refundable_amount', 'destination_is_original_payer',
             'alternative_destination_approval', 'blocked_by_reversal', 'active_freeze', 'unresolved_provider_outcome'],
             ['original_collection_verified', 'sufficient_refundable_amount'], ['blocked_by_reversal', 'active_freeze', 'unresolved_provider_outcome']],
+        'withdraw' => [['wallet_id', 'funds_settled', 'funds_reconciled', 'sufficient_withdrawable_balance', 'destination_verified', 'destination_ref',
+            'hold_or_freeze', 'kyc_aml', 'kyc_aml_basis', 'unresolved_provider_outcome'],
+            ['funds_settled', 'funds_reconciled', 'sufficient_withdrawable_balance', 'destination_verified'], ['hold_or_freeze', 'unresolved_provider_outcome']],
     ];
 
     private const SOURCES = ['provider_api', 'provider_settlement_record', 'internal_ledger', 'manual_with_independent_approval'];
     private const IDS = ['evidence_id' => 'evd', 'policy_decision_id' => 'dec', 'audit_id' => 'aud', 'payment_intent_id' => 'pin',
-        'provider_account_id' => 'pac', 'escrow_id' => 'esc'];
+        'provider_account_id' => 'pac', 'escrow_id' => 'esc', 'wallet_id' => 'wal'];
 
     /**
      * @param array<string, mixed> $record
@@ -85,7 +88,7 @@ final class Evidence
         foreach ($false as $k) {
             if ($record[$k] !== false) {
                 throw new SiloKitException($k === 'unresolved_provider_outcome' ? ErrorCode::ProviderOutcomeUnknown
-                    : ($k === 'active_freeze' ? ErrorCode::Frozen : ErrorCode::EvidenceInsufficient), "Evidence shows {$k}.");
+                    : (\in_array($k, ['active_freeze', 'hold_or_freeze'], true) ? ErrorCode::Frozen : ErrorCode::EvidenceInsufficient), "Evidence shows {$k}.");
             }
         }
         self::operationSpecific($record, $operation);
@@ -102,6 +105,10 @@ final class Evidence
         if ($operation === 'release' && (!\in_array($r['delivery_or_dispute_condition'], ['delivery_confirmed', 'delivery_condition_met', 'dispute_resolution'], true)
             || !\is_string($r['condition_ref']) || trim($r['condition_ref']) === '')) {
             throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'Release needs a met delivery or dispute condition and its reference.');
+        }
+        if ($operation === 'withdraw' && (!\is_string($r['destination_ref']) || trim($r['destination_ref']) === ''
+            || !\in_array($r['kyc_aml'], ['passed', 'not_applicable'], true) || !\is_string($r['kyc_aml_basis']) || trim($r['kyc_aml_basis']) === '')) {
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'A withdrawal needs a verified destination and a KYC/AML outcome with its basis.');
         }
         if ($operation === 'refund') {
             if (!\in_array($r['source_funds'], ['escrow_held', 'unallocated_funds', 'direct_payment'], true) || !\is_bool($r['destination_is_original_payer'])) {
