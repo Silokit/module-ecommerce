@@ -1,0 +1,33 @@
+{
+  "name": "ecommerce",
+  "version": "0.1.0",
+  "class": "mandatory_when_money_enabled",
+  "contracts_version": "^0.2",
+  "core_constraint": "^0.1",
+  "dependencies": [],
+  "capabilities": [
+    {
+      "id": "ecommerce.ledger",
+      "extension_contract": "SiloKit\\Ecommerce\\Ledger\\Ledger",
+      "extension_contract_version": "0.1.0"
+    }
+  ],
+  "permissions": {
+    "database": "via_core_repositories",
+    "network_hosts": [],
+    "secrets": [],
+    "actions": [
+      "POST_JOURNAL",
+      "REVERSE_JOURNAL",
+      "OPEN_ACCOUNT"
+    ]
+  },
+  "events": {
+    "publishes": [
+      "LedgerPosted"
+    ],
+    "subscribes": []
+  },
+  "owner": "silokit-financial",
+  "isolation": "in_process_trusted"
+}

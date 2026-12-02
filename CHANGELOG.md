@@ -1,0 +1,11 @@
+# Changelog
+
+## Unreleased (0.1.0-dev)
+
+- Repository created (build step 4, in parallel with security under D28).
+- Ledger: accounts, journals and lines (silo migration 0001), `JournalCommand` (contracts
+  post-journal-command), `Ledger::openAccount/post/reverse/journal/balances`. Atomic with Audit and
+  Outbox through contracts `SiloWork`. The database enforces balance per currency at COMMIT,
+  append-only history, one reversal per journal, lines only at posting time, account currency and
+  status, one journal per business transaction, and no cross-Silo references. 12 tests (7 on
+  PostgreSQL 16); records and `LedgerPosted` validate against contracts 0.2.0.
