@@ -317,4 +317,82 @@ final class EscrowPgTest extends PgTestCase implements FreezeCheck
         }
         self::assertSame(['funded' => '3000', 'held' => '3000', 'released' => '0', 'refunded' => '0', 'pending_release' => '0', 'pending_refund' => '1000'], $this->amounts($id));
     }
+
+    private function dispute(string $escrowId, ?SiloContext $who = null): array
+    {
+        $who ??= $this->asPayer();
+
+        return self::in($who, fn (WorkTransaction $tx) => $this->escrows->openDispute($tx, $who, Id::of(IdType::Escrow, $escrowId), 'item not as described'));
+    }
+
+    private function asPayer(): SiloContext
+    {
+        return new SiloContext($this->ctx->siloId, \SiloKit\Contracts\Context\Principal::persona(Id::generate(IdType::Person), $this->payer), $this->ctx->requestId,
+            $this->ctx->correlationId, $this->ctx->security, ['buyer'], $this->ctx->connection, $this->ctx->membershipVerifiedAt);
+    }
+
+    private function resolve(string $disputeId, int $release, int $refund): array
+    {
+        return $this->tx(fn (WorkTransaction $tx) => $this->escrows->resolveDispute($tx, $this->ctx, Id::of(IdType::Dispute, $disputeId),
+            ['release_gross' => ['amount' => (string) $release, 'currency' => 'ZAR'], 'refund' => ['amount' => (string) $refund, 'currency' => 'ZAR'], 'reason' => 'split decided']));
+    }
+
+    public function testADisputeResolvedSplitReleasesAndRefundsThroughTheSamePath(): void
+    {
+        $this->policy->allow = ['CREATE escrow', 'DISPUTE escrow', 'APPROVE dispute', 'RELEASE escrow'];
+        [$id] = $this->heldEscrow();
+        $d = $this->dispute($id);
+        self::valid($d, 'schemas/escrow/dispute.schema.json');
+        self::assertSame(['in_escrow', 'open', 'DISPUTED', $this->payer->value], [$d['case_type'], $d['status'], $this->get($id)['state'], $d['raised_by_persona_id']]);
+        self::assertSame('INVALID_TRANSITION', self::code(fn () => $this->leg('release', $id, 1000)), 'no ordinary legs while disputed');
+        self::assertSame('INSUFFICIENT_FUNDS', self::code(fn () => $this->resolve($d['dispute_id'], 6000, 5000)));
+
+        $resolved = $this->resolve($d['dispute_id'], 6000, 4000);
+        self::valid($resolved, 'schemas/escrow/dispute.schema.json');
+        self::assertSame(['resolved', ['amount' => '6000', 'currency' => 'ZAR']], [$resolved['status'], $resolved['resolution']['release_gross']]);
+        self::assertSame(['REFUND_PENDING', '6000', '4000'], [$this->get($id)['state'], $this->amounts($id)['released'], $this->amounts($id)['pending_refund']]);
+        self::assertSame('6000', $this->walletAvailable($this->payee));
+        $refundLeg = self::$admin->query("SELECT escrow_leg_id FROM ecommerce_escrow_legs WHERE escrow_id = '{$id}' AND kind = 'refund'")->fetchColumn();
+        $this->outcome($refundLeg, 'succeeded');
+        self::assertSame('SETTLED_SPLIT', $this->get($id)['state']);
+        self::assertSame('INVALID_TRANSITION', self::code(fn () => $this->resolve($d['dispute_id'], 1, 0)), 'resolved once');
+        $types = self::$admin->query("SELECT event->>'event_type' FROM silokit_outbox_messages WHERE event->'aggregate'->>'id' = '{$id}' ORDER BY created_at")->fetchAll(\PDO::FETCH_COLUMN);
+        self::assertSame(['EscrowFunded', 'DisputeOpened', 'EscrowReleased', 'EscrowRefunded'], $types);
+    }
+
+    public function testAWithdrawnDisputeReturnsToHeldAndOnlyOneIsOpenAtATime(): void
+    {
+        $this->policy->allow = ['CREATE escrow', 'DISPUTE escrow', 'WITHDRAW_DISPUTE dispute', 'RELEASE escrow'];
+        [$id] = $this->heldEscrow();
+        $d = $this->dispute($id);
+        self::assertNotNull(self::code(fn () => $this->dispute($id)), 'one open dispute per escrow');
+        try {
+            $this->tx(fn (WorkTransaction $tx) => $tx->connection()->exec("INSERT INTO ecommerce_disputes (dispute_id, escrow_id, case_type, raised_by_persona_id, reason)
+                VALUES ('" . Id::generate(IdType::Dispute)->value . "', '{$id}', 'in_escrow', '{$this->payee->value}', 'again')"));
+            $allowed = true;
+        } catch (\PDOException) {
+            $allowed = false;
+        }
+        self::assertFalse($allowed, 'the database allows one open in-escrow dispute per escrow');
+        $w = self::in($this->asPayer(), fn (WorkTransaction $tx) => $this->escrows->withdrawDispute($tx, $this->asPayer(), Id::of(IdType::Dispute, $d['dispute_id'])));
+        self::valid($w, 'schemas/escrow/dispute.schema.json');
+        self::assertSame(['withdrawn', 'HELD'], [$w['status'], $this->get($id)['state']]);
+        self::assertStringContainsString('"is_raiser":true', implode("\n", $this->policy->requests));
+        self::assertNull(self::code(fn () => $this->leg('release', $id, 10000)), 'business as usual after withdrawal');
+    }
+
+    public function testDisputesWaitForPendingProviderLegsAndAfterReleaseOpenALinkedCase(): void
+    {
+        $this->policy->allow = ['CREATE escrow', 'DISPUTE escrow', 'RELEASE escrow', 'REFUND escrow'];
+        [$id] = $this->heldEscrow();
+        $refund = $this->leg('refund', $id, 4000);
+        self::assertSame('PROVIDER_OUTCOME_UNKNOWN', self::code(fn () => $this->dispute($id)), 'a submitted leg is not cancelled behind the provider\'s back');
+        $this->outcome($refund['escrow_leg_id'], 'failed');
+        $this->leg('release', $id, 10000);
+        $case = $this->dispute($id);
+        self::assertSame(['post_release', 'open', 'RELEASED'], [$case['case_type'], $case['status'], $this->get($id)['state']], 'history is not rewritten');
+        $this->policy->allow = ['CREATE escrow'];
+        self::assertSame('POLICY_DENIED', self::code(fn () => $this->dispute($id)));
+        self::assertSame('POLICY_DENIED', self::code(fn () => self::in($this->ctx, fn (WorkTransaction $tx) => $this->escrows->openDispute($tx, $this->ctx, Id::of(IdType::Escrow, $id), 'x'))));
+    }
 }

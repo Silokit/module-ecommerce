@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 53, including 19 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
+Tests: 56, including 22 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -87,11 +87,20 @@ caller's transaction. Each escrow has three Ledger accounts: funding, held and i
 | Money arriving after cancellation or expiry is posted to unallocated funds; the escrow stays closed | Code and Ledger |
 
 Escrow refunds go only to the original payer; refunds to anyone else need a separately approved flow
-(not built). Disputes and resolution come next.
+(not built).
+
+**Disputes** (`openDispute`, `resolveDispute`, `withdrawDispute`; contracts `DISPUTE` on escrow,
+`APPROVE` and `WITHDRAW_DISPUTE` on dispute): before release a dispute moves the escrow to DISPUTED and
+stops ordinary legs; an approved resolution allocates part or all of what is held to a release and/or
+a refund, through exactly the same leg path (Policy, evidence recorded from the resolution, freezes,
+Ledger); withdrawal returns to HELD (F9). After release or a split settlement, a dispute opens a
+linked post-release case and the escrow's history isn't rewritten (6.5.6). One open in-escrow dispute
+per escrow (database). While a provider leg is in flight a dispute waits for its outcome: the
+contracts leg machine can't yet cancel a submitted leg (open contract item).
 
 ## Not built yet
 
-Withdrawable balances and withdrawals (6.7), escrow disputes and resolution (6.5.1, 6.5.6), refunds of unallocated funds, payment
+Withdrawable balances and withdrawals (6.7), refunds of unallocated funds, payment
 orchestration and test provider adapters (6.1, 6.7), orders and catalogue, fees and splits, and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).

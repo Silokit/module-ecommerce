@@ -2,6 +2,9 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Disputes (silo migration 0004): open, resolve (release and/or refund through the common leg path,
+  evidence recorded from the approved resolution), withdraw (F9); post-release cases; one open
+  in-escrow dispute per escrow. 56 tests.
 - Stored escrows (silo migration 0003): `Escrows::create/initiateFunding/verifyFunding/release/refund/
   legOutcome/cancel/expire`, `Evidence` (contracts evidence-funding/release/refund),
   `Ledger::ensureAccount`. The database holds each escrow to its Ledger accounts at COMMIT and to the

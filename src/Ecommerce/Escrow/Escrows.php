@@ -216,6 +216,126 @@ final class Escrows
         return $this->legRecord($tx, $legId);
     }
 
+    /**
+     * A dispute (spec 6.5.1; contracts DISPUTE on "escrow"). Before release it moves the escrow to
+     * DISPUTED; after release or a split settlement it opens a linked post-release case and the escrow
+     * doesn't change (6.5.6). While a provider leg is in flight the dispute waits for its outcome: the
+     * contracts leg machine has no way to cancel a submitted leg yet (open contract item).
+     *
+     * @return array<string, mixed> contracts escrow/dispute
+     */
+    public function openDispute(WorkTransaction $tx, SiloContext $actor, Id $escrowId, string $reason): array
+    {
+        if (trim($reason) === '' || mb_strlen($reason) > 2000) {
+            throw ContractViolation::validation('A dispute records a reason of 1–2000 characters.');
+        }
+        $persona = $actor->principal->personaId ?? throw new SiloKitException(ErrorCode::PolicyDenied, 'Disputes are raised by people.');
+        [$row, $engine] = $this->load($tx, $escrowId);
+        $this->authorization->authorize(new PolicyRequest($actor, 'DISPUTE', 'escrow', $row['escrow_id'],
+            $this->parties($actor, Id::of(IdType::Persona, $row['payer_persona_id']), Id::of(IdType::Persona, $row['payee_persona_id']))), sensitive: true);
+        $caseType = \in_array($row['state'], ['RELEASED', 'SETTLED_SPLIT'], true) ? 'post_release' : 'in_escrow';
+        if ($caseType === 'in_escrow') {
+            $engine->dispute(false);
+            $this->save($tx, $actor, $row, $engine, 'DISPUTE');
+        }
+        $id = Id::generate(IdType::Dispute)->value;
+        $tx->connection()->prepare('INSERT INTO ecommerce_disputes (dispute_id, escrow_id, case_type, raised_by_persona_id, reason) VALUES (:d, :e, :c, :p, :r)')
+            ->execute(['d' => $id, 'e' => $row['escrow_id'], 'c' => $caseType, 'p' => $persona->value, 'r' => $reason]);
+        $tx->audit()->record($actor, 'DISPUTE', 'dispute', $id, AuditResult::Success, $reason, null, ['escrow_id' => $row['escrow_id'], 'case_type' => $caseType]);
+        $this->event($tx, $actor, 'DisputeOpened', $this->escrow($tx, $escrowId), ['dispute_id' => $id, 'escrow_id' => $row['escrow_id'], 'case_type' => $caseType]);
+
+        return $this->dispute($tx, Id::of(IdType::Dispute, $id));
+    }
+
+    /**
+     * An approved resolution (contracts APPROVE on "dispute"): part or all of what is held goes to the
+     * payee (release, settled to their wallet) and/or back to the payer (refund, through the provider).
+     * Its legs take the same path as any other, with evidence recorded from the resolution itself.
+     *
+     * @param array{release_gross: array<string, string>, refund: array<string, string>, reason: string} $request contracts escrow/resolve-dispute-request
+     * @return array<string, mixed> contracts escrow/dispute
+     */
+    public function resolveDispute(WorkTransaction $tx, SiloContext $actor, Id $disputeId, array $request): array
+    {
+        $keys = array_keys($request);
+        sort($keys);
+        if ($keys !== ['reason', 'refund', 'release_gross'] || !\is_string($request['reason']) || trim($request['reason']) === '' || mb_strlen($request['reason']) > 2000
+            || !\is_array($request['release_gross']) || !\is_array($request['refund'])) {
+            throw ContractViolation::validation('A resolution is {release_gross, refund, reason}.');
+        }
+        $release = Money::fromContract($request['release_gross']);
+        $refund = Money::fromContract($request['refund']);
+        $d = $this->disputeRow($tx, $disputeId, true);
+        if ($d['case_type'] !== 'in_escrow' || !\in_array($d['status'], ['open', 'under_resolution'], true)) {
+            throw new SiloKitException(ErrorCode::InvalidTransition, 'Only an open in-escrow dispute is resolved here.');
+        }
+        $escrowId = Id::of(IdType::Escrow, $d['escrow_id']);
+        [$row, $engine] = $this->load($tx, $escrowId);
+        if ($release->currency->code !== $row['currency'] || $refund->currency->code !== $row['currency'] || ($release->isZero() && $refund->isZero())) {
+            throw ContractViolation::validation('A resolution allocates a positive amount in the escrow\'s currency.');
+        }
+        $decision = $this->authorization->authorize(new PolicyRequest($actor, 'APPROVE', 'dispute', $d['dispute_id'],
+            $this->parties($actor, Id::of(IdType::Persona, $row['payer_persona_id']), Id::of(IdType::Persona, $row['payee_persona_id']))), sensitive: true);
+        if ($row['state'] === 'DISPUTED') {
+            $engine->startResolution();
+            $this->save($tx, $actor, $row, $engine, 'RESOLUTION_STARTED', [], ['dispute_id' => $d['dispute_id']]);
+            $this->setDispute($tx, $d['dispute_id'], 'under_resolution');
+            [$row, $engine] = $this->load($tx, $escrowId);
+        }
+        if ($release->minor + $refund->minor > $engine->spendable()) {
+            throw new SiloKitException(ErrorCode::InsufficientFunds, 'The resolution allocates more than is held.');
+        }
+        $auditId = $tx->audit()->record($actor, 'APPROVE', 'dispute', $d['dispute_id'], AuditResult::Success, $request['reason'], null,
+            ['release_gross' => $release->toContract(), 'refund' => $refund->toContract()]);
+        foreach (['release' => $release, 'refund' => $refund] as $kind => $amount) {
+            if ($amount->isZero()) {
+                continue;
+            }
+            [$row, $engine] = $this->load($tx, $escrowId);
+            $this->startLeg($tx, $actor, $escrowId, $row, $engine, $kind, $amount, $this->resolutionEvidence($actor, $row, $d['dispute_id'], $kind, $amount,
+                $decision->decisionId->value, $auditId), $decision->decisionId->value, 'sha256:' . hash('sha256', "dispute:{$d['dispute_id']}:{$kind}"), $request['reason']);
+        }
+        $resolution = ['release_gross' => $release->toContract(), 'refund' => $refund->toContract(), 'decided_by' => $actor->principal->id()->value,
+            'policy_decision_id' => $decision->decisionId->value];
+        $this->setDispute($tx, $d['dispute_id'], 'resolved', $resolution);
+
+        return $this->dispute($tx, $disputeId);
+    }
+
+    /** F9: the dispute is withdrawn; an in-escrow dispute returns the escrow to HELD. @return array<string, mixed> */
+    public function withdrawDispute(WorkTransaction $tx, SiloContext $actor, Id $disputeId): array
+    {
+        $d = $this->disputeRow($tx, $disputeId, true);
+        if (!\in_array($d['status'], ['open', 'under_resolution'], true)) {
+            throw new SiloKitException(ErrorCode::InvalidTransition, "The dispute is already {$d['status']}.");
+        }
+        $escrowId = Id::of(IdType::Escrow, $d['escrow_id']);
+        [$row, $engine] = $this->load($tx, $escrowId);
+        $decision = $this->authorization->authorize(new PolicyRequest($actor, 'WITHDRAW_DISPUTE', 'dispute', $d['dispute_id'],
+            $this->parties($actor, Id::of(IdType::Persona, $row['payer_persona_id']), Id::of(IdType::Persona, $row['payee_persona_id']))
+            + ['is_raiser' => $actor->principal->personaId?->value === $d['raised_by_persona_id']]), sensitive: true);
+        if ($d['case_type'] === 'in_escrow') {
+            $engine->withdrawDispute();
+            $this->save($tx, $actor, $row, $engine, 'WITHDRAW_DISPUTE', [], ['dispute_id' => $d['dispute_id']]);
+        }
+        $this->setDispute($tx, $d['dispute_id'], 'withdrawn', null, ['withdrawn_by' => $actor->principal->id()->value, 'policy_decision_id' => $decision->decisionId->value]);
+        $tx->audit()->record($actor, 'WITHDRAW_DISPUTE', 'dispute', $d['dispute_id'], AuditResult::Success);
+        $this->event($tx, $actor, 'DisputeWithdrawn', $this->escrow($tx, $escrowId), ['dispute_id' => $d['dispute_id'], 'escrow_id' => $d['escrow_id']]);
+
+        return $this->dispute($tx, $disputeId);
+    }
+
+    /** @return array<string, mixed> contracts escrow/dispute */
+    public function dispute(WorkTransaction $tx, Id $disputeId): array
+    {
+        $d = $this->disputeRow($tx, $disputeId, false);
+
+        return ['dispute_id' => $d['dispute_id'], 'escrow_id' => $d['escrow_id'], 'case_type' => $d['case_type'], 'raised_by_persona_id' => $d['raised_by_persona_id'],
+            'reason' => $d['reason'], 'status' => $d['status'],
+            'resolution' => $d['resolution'] === null ? null : json_decode((string) $d['resolution'], true, 8, JSON_THROW_ON_ERROR),
+            'withdrawal' => $d['withdrawal'] === null ? null : json_decode((string) $d['withdrawal'], true, 8, JSON_THROW_ON_ERROR)];
+    }
+
     /** @return array<string, mixed> contracts escrow/escrow */
     public function escrow(WorkTransaction $tx, Id $escrowId): array
     {
@@ -274,6 +394,20 @@ final class Escrows
             // Refunds to other destinations need a separate approved flow, not this one.
             throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'An escrow refund returns held funds to the original payment\'s payer.');
         }
+        $legId = $this->startLeg($tx, $actor, $escrowId, $row, $engine, $kind, $amount, $evidence, $decision->decisionId->value, $key->hash(), $command['reason']);
+
+        return $this->legRecord($tx, Id::of(IdType::EscrowLeg, $legId));
+    }
+
+    /**
+     * The steps every leg takes, whoever asked for it: freezes (fail closed), the engine, the evidence
+     * (used once), Audit, the leg, the Ledger move to in-flight, the escrow; a release then settles.
+     *
+     * @param array<string, mixed> $row @param array<string, mixed> $evidence
+     */
+    private function startLeg(WorkTransaction $tx, SiloContext $actor, Id $escrowId, array $row, EscrowState $engine, string $kind, Money $amount,
+        array $evidence, string $decisionId, string $keyHash, string $reason): string
+    {
         $beneficiary = $kind === 'release' ? $row['payee_persona_id'] : $row['payer_persona_id'];
         if ($row['order_id'] !== null) {
             FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Order, $row['order_id']);
@@ -284,12 +418,12 @@ final class Escrows
         $engine->submitLeg($legId, $kind, $amount->minor);
         $this->recordEvidence($tx, $evidence, $kind, $row['escrow_id'], $amount);
         $auditId = $tx->audit()->record($actor, $kind === 'release' ? 'RELEASE' : 'REFUND', 'escrow', $row['escrow_id'], AuditResult::Success,
-            $command['reason'], null, ['escrow_leg_id' => $legId, 'gross' => $amount->toContract(), 'evidence_id' => $evidence['evidence_id']]);
+            $reason, null, ['escrow_leg_id' => $legId, 'gross' => $amount->toContract(), 'evidence_id' => $evidence['evidence_id']]);
         $tx->connection()->prepare('INSERT INTO ecommerce_escrow_legs (escrow_leg_id, escrow_id, kind, gross_minor, currency, beneficiary_ref,
                 policy_decision_id, evidence_id, channel, audit_id, idempotency_key_hash)
             VALUES (:id, :e, :k, :g, :c, :b, :d, :ev, :ch, :a, :h)')->execute(['id' => $legId, 'e' => $row['escrow_id'], 'k' => $kind,
-            'g' => (string) $amount->minor, 'c' => $amount->currency->code, 'b' => $beneficiary, 'd' => $decision->decisionId->value,
-            'ev' => $evidence['evidence_id'], 'ch' => $kind === 'release' ? 'internal' : 'provider', 'a' => $auditId, 'h' => $key->hash()]);
+            'g' => (string) $amount->minor, 'c' => $amount->currency->code, 'b' => $beneficiary, 'd' => $decisionId,
+            'ev' => $evidence['evidence_id'], 'ch' => $kind === 'release' ? 'internal' : 'provider', 'a' => $auditId, 'h' => $keyHash]);
         $this->setLeg($tx, $legId, 'submitted', null, null);
         $this->post($tx, $actor, 'escrow_leg_submit', $legId, "Leg {$legId}", $row['held_account_id'], $row['in_flight_account_id'], $amount);
         $this->save($tx, $actor, $row, $engine, $kind === 'release' ? 'RELEASE_STARTED' : 'REFUND_STARTED', [], ['escrow_leg_id' => $legId]);
@@ -299,7 +433,8 @@ final class Escrows
             $this->settle($tx, $actor, $row, $engine, $this->legRow($tx, Id::of(IdType::EscrowLeg, $legId)), null);
         }
 
-        return $this->legRecord($tx, Id::of(IdType::EscrowLeg, $legId));
+
+        return $legId;
     }
 
     /** @param array<string, mixed> $row @param array<string, mixed> $leg */
@@ -322,6 +457,46 @@ final class Escrows
                 'fee' => Money::zero($gross->currency)->toContract(), 'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]
             : ['escrow_id' => $row['escrow_id'], 'escrow_leg_id' => $leg['escrow_leg_id'], 'amount' => $gross->toContract(),
                 'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]);
+    }
+
+    /** @return array<string, mixed> */
+    private function disputeRow(WorkTransaction $tx, Id $disputeId, bool $lock): array
+    {
+        $q = $tx->connection()->prepare('SELECT * FROM ecommerce_disputes WHERE dispute_id = :d' . ($lock ? ' FOR UPDATE' : ''));
+        $q->execute(['d' => $disputeId->value]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown dispute.') : $row;
+    }
+
+    /** @param array<string, mixed>|null $resolution @param array<string, mixed>|null $withdrawal */
+    private function setDispute(WorkTransaction $tx, string $disputeId, string $status, ?array $resolution = null, ?array $withdrawal = null): void
+    {
+        $tx->connection()->prepare('UPDATE ecommerce_disputes SET status = :s, resolution = COALESCE(:r::jsonb, resolution), withdrawal = COALESCE(:w::jsonb, withdrawal)
+            WHERE dispute_id = :d')->execute(['s' => $status, 'd' => $disputeId,
+            'r' => $resolution === null ? null : json_encode($resolution, JSON_THROW_ON_ERROR), 'w' => $withdrawal === null ? null : json_encode($withdrawal, JSON_THROW_ON_ERROR)]);
+    }
+
+    /**
+     * Evidence for a resolution leg, recorded from facts this module has verified: the escrow was funded
+     * from its payment intent, enough is held, the dispute's resolution was approved under Policy.
+     *
+     * @param array<string, mixed> $row
+     * @return array<string, mixed> contracts payment/evidence-release or evidence-refund
+     */
+    private function resolutionEvidence(SiloContext $actor, array $row, string $disputeId, string $kind, Money $amount, string $decisionId, string $auditId): array
+    {
+        $common = ['operation' => $kind, 'evidence_id' => Id::generate(IdType::Evidence)->value, 'silo_id' => $actor->siloId->value,
+            'amount' => $amount->toContract(), 'collected_at' => $this->clock->now()->toString(), 'source' => 'internal_ledger',
+            'submitted_by' => "dispute-resolution:{$disputeId}", 'independent_approver' => null, 'policy_decision_id' => $decisionId, 'audit_id' => $auditId,
+            'idempotency_key_hash' => 'sha256:' . hash('sha256', "dispute:{$disputeId}:{$kind}")];
+
+        return $common + ($kind === 'release'
+            ? ['escrow_id' => $row['escrow_id'], 'funding_verified' => true, 'sufficient_held_amount' => true, 'delivery_or_dispute_condition' => 'dispute_resolution',
+                'condition_ref' => $disputeId, 'active_freeze' => false, 'unresolved_provider_outcome' => false]
+            : ['payment_intent_id' => $row['payment_intent_id'], 'source_funds' => 'escrow_held', 'original_collection_verified' => true,
+                'sufficient_refundable_amount' => true, 'destination_is_original_payer' => true, 'alternative_destination_approval' => null,
+                'blocked_by_reversal' => false, 'active_freeze' => false, 'unresolved_provider_outcome' => false]);
     }
 
     /** @return array{0: array<string, mixed>, 1: EscrowState} */

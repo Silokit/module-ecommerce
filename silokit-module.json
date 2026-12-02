@@ -27,12 +27,15 @@
     "network_hosts": [],
     "secrets": [],
     "actions": [
+      "APPROVE",
       "CREATE",
+      "DISPUTE",
       "OPEN_ACCOUNT",
       "POST_JOURNAL",
       "REFUND",
       "RELEASE",
-      "REVERSE_JOURNAL"
+      "REVERSE_JOURNAL",
+      "WITHDRAW_DISPUTE"
     ]
   },
   "events": {
@@ -41,7 +44,9 @@
       "EscrowFunded",
       "EscrowReleased",
       "EscrowRefunded",
-      "EscrowLegOutcomeUnknown"
+      "EscrowLegOutcomeUnknown",
+      "DisputeOpened",
+      "DisputeWithdrawn"
     ],
     "subscribes": []
   },
