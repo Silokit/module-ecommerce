@@ -92,7 +92,6 @@ final class Orders implements FundingListener
         if ($seller->equals($buyerId)) {
             throw ContractViolation::validation('Buyer and seller differ.');
         }
-        $this->authorization->authorize(new PolicyRequest($buyer, 'CREATE', 'order', null, ['seller_persona_id' => $seller->value]), sensitive: true);
         $requestHash = 'sha256:' . hash('sha256', CanonicalJson::encode($request));
         $tx->connection()->prepare("SELECT pg_advisory_xact_lock(hashtextextended('silokit.order:' || :b || ':' || :k, 0))")
             ->execute(['b' => $buyerId->value, 'k' => $key->hash()]);
@@ -105,6 +104,10 @@ final class Orders implements FundingListener
 
             return $this->order($tx, Id::of(IdType::Order, $found['order_id'])); // the same request: the same order
         }
+        // Sniffer Dog first, before this transaction writes any audit record: a freeze it decides on is
+        // audited in its own session, which must not wait on this transaction's audit-stream lock.
+        $this->reportOrder($buyer, $buyerId->value);
+        $this->authorization->authorize(new PolicyRequest($buyer, 'CREATE', 'order', null, ['seller_persona_id' => $seller->value]), sensitive: true);
 
         $lines = [];
         $total = null;
@@ -126,8 +129,6 @@ final class Orders implements FundingListener
             $total = $total === null ? $lineTotal : $total->plus($lineTotal);
             $lines[] = [$l['product_id'], $l['quantity'], $unit, $lineTotal];
         }
-        $this->reportOrder($buyer, $buyerId->value);
-
         $id = Id::generate(IdType::Order)->value;
         $pdo = $tx->connection();
         $pdo->prepare('INSERT INTO ecommerce_orders (order_id, buyer_persona_id, seller_persona_id, total_minor, currency, idempotency_key_hash, request_hash)

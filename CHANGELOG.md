@@ -2,6 +2,8 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Orders report to Sniffer Dog before Policy and before any audit record in the transaction, so a
+  freeze Sniffer Dog decides on is audited in its own session without waiting on this transaction.
 - Fix: "the latest reconciliation run" is now the latest recorded (silo migration 0010,
   `recorded_seq`), not the latest `completed_at`: runs finishing at the same instant could make a
   withdrawal see an older failed run. Found by Core's Gate 2 acceptance test.
