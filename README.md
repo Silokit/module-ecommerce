@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 46, including 12 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
+Tests: 53, including 19 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -71,9 +71,27 @@ passes the contracts' escrow conformance scenarios step by step.
   chargebacks (F3) aren't modelled. The 7 scenarios tagged F2 or F3 are checked to be refused at
   exactly the step that needs them; no approved scenario is skipped.
 
+## Built so far: stored escrows (spec 6.5, 6.7)
+
+`Escrow\Escrows` stores escrows with the engine's rules, every movement in the Ledger, in the
+caller's transaction. Each escrow has three Ledger accounts: funding, held and in-flight.
+
+| Guarantee | Enforced by |
+| --- | --- |
+| An escrow's amounts always equal its Ledger accounts: held = funding + held + in-flight, funded = what was credited to funding, in-flight = its open legs | The database at COMMIT, checked when the escrow, a leg or any line on its accounts changes; a journal moving money out of an escrow account behind its back is refused |
+| Only approved contract transitions; terminal escrows never change; every change bumps the version by one; parties, amounts and accounts are fixed | Engine, and a database trigger |
+| Funding needs evidence of collection into custody that matches the escrow's payment intent, amount and currency (6.7); a webhook signature or upload is never enough; manual evidence needs an independent approver | `Evidence` |
+| Release and refund need Policy (`RELEASE` / `REFUND` on `escrow`, sensitive), matching evidence, the current version, and no freeze on the order or the beneficiary's account | Code, through contracts `Authorization` and `FreezeCheck` (fail closed) |
+| Each piece of evidence is used once; a retried request (same idempotency key) is the same leg | Database primary key and unique index |
+| A release pays the payee's wallet inside the platform; a refund is a provider leg that stays in flight until its outcome, and while an outcome is unknown nothing else moves | Engine and Ledger |
+| Money arriving after cancellation or expiry is posted to unallocated funds; the escrow stays closed | Code and Ledger |
+
+Escrow refunds go only to the original payer; refunds to anyone else need a separately approved flow
+(not built). Disputes and resolution come next.
+
 ## Not built yet
 
-Withdrawable balances and withdrawals (6.7), escrow storage with its Ledger journals, evidence and Policy (6.5, 6.7), payment
+Withdrawable balances and withdrawals (6.7), escrow disputes and resolution (6.5.1, 6.5.6), refunds of unallocated funds, payment
 orchestration and test provider adapters (6.1, 6.7), orders and catalogue, fees and splits, and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).

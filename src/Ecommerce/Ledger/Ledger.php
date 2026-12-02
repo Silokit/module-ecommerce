@@ -71,6 +71,35 @@ final class Ledger
         return $account;
     }
 
+    /**
+     * The account with this code, opening it if this Silo doesn't have it yet (shared accounts such as
+     * custody). An existing account with a different type, purpose or currency is refused.
+     *
+     * @return array<string, mixed> contracts ledger/account
+     */
+    public function ensureAccount(WorkTransaction $tx, SiloContext $actor, string $code, string $type, string $purpose, Currency $currency): array
+    {
+        $existing = $this->accountByCode($tx, $code);
+        if ($existing === null) {
+            return $this->openAccount($tx, $actor, $code, $type, $purpose, $currency);
+        }
+        if ([$existing['type'], $existing['purpose'], $existing['currency']] !== [$type, $purpose, $currency->code]) {
+            throw ContractViolation::validation("Account '{$code}' exists with a different type, purpose or currency.");
+        }
+
+        return $existing;
+    }
+
+    /** @return array<string, mixed>|null contracts ledger/account */
+    public function accountByCode(WorkTransaction $tx, string $code): ?array
+    {
+        $q = $tx->connection()->prepare('SELECT account_id, silo_id, code, type, purpose, currency, owner_persona_id, status FROM ecommerce_accounts WHERE code = :c');
+        $q->execute(['c' => $code]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
     /** @return array<string, mixed> contracts ledger/journal */
     public function post(WorkTransaction $tx, SiloContext $actor, JournalCommand $command): array
     {

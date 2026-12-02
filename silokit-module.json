@@ -15,6 +15,11 @@
       "id": "ecommerce.wallets",
       "extension_contract": "SiloKit\\Ecommerce\\Wallet\\Wallets",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.escrow",
+      "extension_contract": "SiloKit\\Ecommerce\\Escrow\\Escrows",
+      "extension_contract_version": "0.1.0"
     }
   ],
   "permissions": {
@@ -22,14 +27,21 @@
     "network_hosts": [],
     "secrets": [],
     "actions": [
+      "CREATE",
+      "OPEN_ACCOUNT",
       "POST_JOURNAL",
-      "REVERSE_JOURNAL",
-      "OPEN_ACCOUNT"
+      "REFUND",
+      "RELEASE",
+      "REVERSE_JOURNAL"
     ]
   },
   "events": {
     "publishes": [
-      "LedgerPosted"
+      "LedgerPosted",
+      "EscrowFunded",
+      "EscrowReleased",
+      "EscrowRefunded",
+      "EscrowLegOutcomeUnknown"
     ],
     "subscribes": []
   },

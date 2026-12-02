@@ -2,6 +2,11 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Stored escrows (silo migration 0003): `Escrows::create/initiateFunding/verifyFunding/release/refund/
+  legOutcome/cancel/expire`, `Evidence` (contracts evidence-funding/release/refund),
+  `Ledger::ensureAccount`. The database holds each escrow to its Ledger accounts at COMMIT and to the
+  contract machine. These tests were the first to write more than ten audit records to one stream and
+  found Core's audit-head ordering bug (fixed in module-core). 53 tests.
 - Escrow engine (`EscrowState`): contracts escrow machine, amounts invariant, legs, disputes (F9),
   late funding as unallocated. All 21 escrow conformance scenarios: 14 approved ones pass, 7 F2/F3
   ones are refused at the step that needs the undecided proposal. Mutation testing found that a

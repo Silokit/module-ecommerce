@@ -1,0 +1,469 @@
+<?php
+
+declare(strict_types=1);
+
+namespace SiloKit\Ecommerce\Escrow;
+
+use SiloKit\Contracts\Audit\AuditResult;
+use SiloKit\Contracts\Context\SiloContext;
+use SiloKit\Contracts\Database\WorkTransaction;
+use SiloKit\Contracts\Error\ContractViolation;
+use SiloKit\Contracts\Error\ErrorCode;
+use SiloKit\Contracts\Error\SiloKitException;
+use SiloKit\Contracts\Event\EventEnvelope;
+use SiloKit\Contracts\Identifier\Id;
+use SiloKit\Contracts\Identifier\IdType;
+use SiloKit\Contracts\Idempotency\IdempotencyKey;
+use SiloKit\Contracts\Idempotency\Scope;
+use SiloKit\Contracts\Money\Currency;
+use SiloKit\Contracts\Money\Money;
+use SiloKit\Contracts\Policy\Authorization;
+use SiloKit\Contracts\Policy\PolicyRequest;
+use SiloKit\Contracts\Security\FreezeCheck;
+use SiloKit\Contracts\Security\FreezeGuard;
+use SiloKit\Contracts\Security\FreezeScope;
+use SiloKit\Contracts\Time\Clock;
+use SiloKit\Ecommerce\Ledger\JournalCommand;
+use SiloKit\Ecommerce\Ledger\Ledger;
+use SiloKit\Ecommerce\Wallet\Wallets;
+
+/**
+ * Escrows (spec 6.5, 6.7): EscrowState's rules, stored, with every movement in the Ledger and every
+ * step in the caller's transaction. Each Escrow has three Ledger accounts: funding (verified money in),
+ * held, and in-flight (legs submitted, outcome pending). The database refuses to commit an Escrow
+ * whose amounts differ from those accounts.
+ *
+ * Money actions are authorized under Policy with the contracts action names (CREATE, RELEASE, REFUND on
+ * "escrow"), need the operation's evidence (each piece used once), and check freezes, failing closed.
+ * A release pays the payee's wallet inside the platform (release is not withdrawal eligibility). A
+ * refund is a provider leg: it stays in flight until the provider's outcome is reported, and while an
+ * outcome is unknown nothing else moves. Provider calls happen outside the transaction.
+ */
+final class Escrows
+{
+    public function __construct(
+        private readonly Ledger $ledger,
+        private readonly Wallets $wallets,
+        private readonly Authorization $authorization,
+        private readonly FreezeCheck $freezes,
+        private readonly Clock $clock,
+    ) {
+    }
+
+    /** @return array<string, mixed> contracts escrow/escrow */
+    public function create(WorkTransaction $tx, SiloContext $actor, Id $payer, Id $payee, Money $expected, ?Id $orderId = null): array
+    {
+        if ($payer->type !== IdType::Persona || $payee->type !== IdType::Persona || $payer->equals($payee) || $expected->isZero()
+            || ($orderId !== null && $orderId->type !== IdType::Order)) {
+            throw ContractViolation::validation('An escrow has a payer and a different payee (personas) and a positive expected amount.');
+        }
+        $this->authorization->authorize(new PolicyRequest($actor, 'CREATE', 'escrow', null, $this->parties($actor, $payer, $payee)), sensitive: true);
+        $id = Id::generate(IdType::Escrow)->value;
+        $code = 'escrow:' . strtolower($id);
+        $accounts = [];
+        foreach (['funding', 'held', 'in_flight'] as $purpose) {
+            $accounts[$purpose] = $this->ledger->openAccount($tx, $actor, "{$code}:{$purpose}", 'liability', 'escrow_liability', $expected->currency)['account_id'];
+        }
+        $tx->audit()->record($actor, 'CREATE', 'escrow', $id, AuditResult::Success, null, null,
+            ['payer' => $payer->value, 'payee' => $payee->value, 'expected' => $expected->toContract(), 'order_id' => $orderId?->value]);
+        $tx->connection()->prepare('INSERT INTO ecommerce_escrows (escrow_id, order_id, payer_persona_id, payee_persona_id, currency, expected_minor,
+                funding_account_id, held_account_id, in_flight_account_id) VALUES (:id, :order, :payer, :payee, :cur, :exp, :f, :h, :i)')
+            ->execute(['id' => $id, 'order' => $orderId?->value, 'payer' => $payer->value, 'payee' => $payee->value, 'cur' => $expected->currency->code,
+                'exp' => (string) $expected->minor, 'f' => $accounts['funding'], 'h' => $accounts['held'], 'i' => $accounts['in_flight']]);
+
+        return $this->escrow($tx, Id::of(IdType::Escrow, $id));
+    }
+
+    public function initiateFunding(WorkTransaction $tx, SiloContext $actor, Id $escrowId, Id $paymentIntentId): array
+    {
+        if ($paymentIntentId->type !== IdType::PaymentIntent) {
+            throw ContractViolation::validation('Funding goes through a payment intent.');
+        }
+        [$row, $engine] = $this->load($tx, $escrowId);
+        if ($row['payment_intent_id'] !== null && $row['payment_intent_id'] !== $paymentIntentId->value) {
+            throw new SiloKitException(ErrorCode::InvalidTransition, 'A new attempt links to the same escrow and its payment intent.');
+        }
+        $engine->initiateFunding();
+
+        return $this->save($tx, $actor, $row, $engine, 'FUNDING_INITIATED', ['payment_intent_id' => $paymentIntentId->value]);
+    }
+
+    public function fundingFailed(WorkTransaction $tx, SiloContext $actor, Id $escrowId): array
+    {
+        [$row, $engine] = $this->load($tx, $escrowId);
+        $engine->fundingFailed();
+
+        return $this->save($tx, $actor, $row, $engine, 'FUNDING_FAILED');
+    }
+
+    public function cancel(WorkTransaction $tx, SiloContext $actor, Id $escrowId, bool $fundingOutcomeUnknown = false): array
+    {
+        [$row, $engine] = $this->load($tx, $escrowId);
+        $engine->cancel($fundingOutcomeUnknown);
+
+        return $this->save($tx, $actor, $row, $engine, 'CANCEL');
+    }
+
+    public function expire(WorkTransaction $tx, SiloContext $actor, Id $escrowId, bool $fundingOutcomeUnknown = false): array
+    {
+        [$row, $engine] = $this->load($tx, $escrowId);
+        $engine->expire($fundingOutcomeUnknown);
+
+        return $this->save($tx, $actor, $row, $engine, 'EXPIRE');
+    }
+
+    /**
+     * Verified collection (spec 6.7 "Fund Escrow"), then the Ledger hold. Money for an Escrow that was
+     * cancelled or expired goes to unallocated funds and the Escrow stays closed (6.5.5).
+     *
+     * @param array<string, mixed> $evidence contracts payment/evidence-funding
+     * @return array{escrow: array<string, mixed>, unallocated: bool}
+     */
+    public function verifyFunding(WorkTransaction $tx, SiloContext $actor, array $evidence): array
+    {
+        $amount = Evidence::validate($evidence, 'fund', $actor);
+        $q = $tx->connection()->prepare('SELECT escrow_id FROM ecommerce_escrows WHERE payment_intent_id = :p');
+        $q->execute(['p' => $evidence['payment_intent_id']]);
+        $escrowId = $q->fetchColumn();
+        if ($escrowId === false) {
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'No escrow is funded by that payment intent.');
+        }
+        [$row, $engine] = $this->load($tx, Id::of(IdType::Escrow, (string) $escrowId));
+        if ($amount->currency->code !== $row['currency'] || (string) $amount->minor !== $row['expected_minor']) {
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'The collected amount or currency does not match the escrow.');
+        }
+        $this->recordEvidence($tx, $evidence, 'fund', $row['escrow_id'], $amount);
+        $currency = Currency::of($row['currency']);
+        $custody = $this->ledger->ensureAccount($tx, $actor, 'custody:' . strtolower($currency->code), 'asset', 'custody', $currency)['account_id'];
+
+        if ($engine->fundingVerified($amount->minor) > 0) {
+            $unallocated = $this->ledger->ensureAccount($tx, $actor, 'unallocated:' . strtolower($currency->code), 'liability', 'unallocated_funds', $currency)['account_id'];
+            $this->post($tx, $actor, 'late_funding', $evidence['evidence_id'], "Late funding for {$row['escrow_id']}", $custody, $unallocated, $amount);
+            $tx->audit()->record($actor, 'FUND', 'escrow', $row['escrow_id'], AuditResult::Success, 'late_funding_unallocated', null,
+                ['evidence_id' => $evidence['evidence_id'], 'amount' => $amount->toContract()]);
+
+            return ['escrow' => $this->escrow($tx, Id::of(IdType::Escrow, $row['escrow_id'])), 'unallocated' => true];
+        }
+        $this->post($tx, $actor, 'escrow_funding', $evidence['evidence_id'], "Funding {$row['escrow_id']}", $custody, $row['funding_account_id'], $amount);
+        $this->save($tx, $actor, $row, $engine, 'FUND', [], ['evidence_id' => $evidence['evidence_id']]);
+        [$row, $engine] = $this->load($tx, Id::of(IdType::Escrow, $row['escrow_id']));
+        $engine->hold();
+        $this->post($tx, $actor, 'escrow_hold', $row['escrow_id'], "Hold {$row['escrow_id']}", $row['funding_account_id'], $row['held_account_id'], $amount);
+        $held = $this->save($tx, $actor, $row, $engine, 'HOLD');
+        $this->event($tx, $actor, 'EscrowFunded', $held, ['escrow_id' => $row['escrow_id'], 'amount' => $amount->toContract(), 'evidence_id' => $evidence['evidence_id']]);
+
+        return ['escrow' => $held, 'unallocated' => false];
+    }
+
+    /**
+     * A release to the payee's wallet (spec 6.7 "Release"): verified funding, enough held, delivery or
+     * dispute conditions met, no active freeze. Settles in the same transaction (internal channel).
+     *
+     * @param array{amount: array<string, string>, evidence_id: string, reason: string, expected_version: int} $command contracts escrow/command-request
+     * @param array<string, mixed> $evidence contracts payment/evidence-release
+     * @return array<string, mixed> contracts escrow/leg
+     */
+    public function release(WorkTransaction $tx, SiloContext $actor, Id $escrowId, array $command, array $evidence, IdempotencyKey $key): array
+    {
+        return $this->leg($tx, $actor, $escrowId, 'release', $command, $evidence, $key);
+    }
+
+    /**
+     * A refund to the original payer through the provider (spec 6.7): it stays in flight until
+     * legOutcome() reports the provider's answer.
+     *
+     * @param array{amount: array<string, string>, evidence_id: string, reason: string, expected_version: int} $command
+     * @param array<string, mixed> $evidence contracts payment/evidence-refund
+     * @return array<string, mixed> contracts escrow/leg
+     */
+    public function refund(WorkTransaction $tx, SiloContext $actor, Id $escrowId, array $command, array $evidence, IdempotencyKey $key): array
+    {
+        return $this->leg($tx, $actor, $escrowId, 'refund', $command, $evidence, $key);
+    }
+
+    /**
+     * The provider's verified answer for a submitted leg: succeeded, failed, or unknown (a timeout: it
+     * stays pending and blocks further movements until reconciled).
+     *
+     * @return array<string, mixed> contracts escrow/leg
+     */
+    public function legOutcome(WorkTransaction $tx, SiloContext $actor, Id $legId, string $outcome, ?string $providerReference = null): array
+    {
+        $leg = $this->legRow($tx, $legId) ?? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown leg.');
+        [$row, $engine] = $this->load($tx, Id::of(IdType::Escrow, $leg['escrow_id']));
+        $gross = Money::of((int) $leg['gross_minor'], $leg['currency']);
+        switch ($outcome) {
+            case 'unknown':
+                $engine->legUnknown($leg['escrow_leg_id']);
+                $this->setLeg($tx, $leg['escrow_leg_id'], 'unknown', $providerReference, 'timeout');
+                $this->event($tx, $actor, 'EscrowLegOutcomeUnknown', $this->escrow($tx, Id::of(IdType::Escrow, $row['escrow_id'])),
+                    ['escrow_id' => $row['escrow_id'], 'escrow_leg_id' => $leg['escrow_leg_id']]);
+                $tx->audit()->record($actor, 'LEG_OUTCOME', 'escrow_leg', $leg['escrow_leg_id'], AuditResult::Success, 'unknown');
+                break;
+            case 'failed':
+                $engine->legFailed($leg['escrow_leg_id']);
+                $this->post($tx, $actor, 'escrow_leg_return', $leg['escrow_leg_id'], "Leg {$leg['escrow_leg_id']} failed", $row['in_flight_account_id'], $row['held_account_id'], $gross);
+                $this->setLeg($tx, $leg['escrow_leg_id'], 'failed', $providerReference, 'failed');
+                $this->save($tx, $actor, $row, $engine, 'LEG_FAILED', [], ['escrow_leg_id' => $leg['escrow_leg_id']]);
+                break;
+            case 'succeeded':
+                $this->settle($tx, $actor, $row, $engine, $leg, $providerReference);
+                break;
+            default:
+                throw ContractViolation::validation('A leg outcome is succeeded, failed or unknown.');
+        }
+
+        return $this->legRecord($tx, $legId);
+    }
+
+    /** @return array<string, mixed> contracts escrow/escrow */
+    public function escrow(WorkTransaction $tx, Id $escrowId): array
+    {
+        $row = $this->row($tx, $escrowId, false) ?? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown escrow.');
+        $engine = $this->engine($tx, $row);
+
+        return [
+            'escrow_id' => $row['escrow_id'],
+            'silo_id' => $row['silo_id'],
+            'order_id' => $row['order_id'],
+            'expected' => ['amount' => $row['expected_minor'], 'currency' => $row['currency']],
+            'state' => $row['state'],
+            'amounts' => $engine->amounts(),
+            'fee_rule_id' => null,
+            'version' => (int) $row['version'],
+            'open_case_ids' => [],
+            'created_at' => self::ts($row['created_at']),
+            'updated_at' => self::ts($row['updated_at']),
+        ];
+    }
+
+    /** @param array<string, mixed> $command @param array<string, mixed> $evidence @return array<string, mixed> */
+    private function leg(WorkTransaction $tx, SiloContext $actor, Id $escrowId, string $kind, array $command, array $evidence, IdempotencyKey $key): array
+    {
+        $keys = array_keys($command);
+        sort($keys);
+        if ($keys !== ['amount', 'evidence_id', 'expected_version', 'reason']
+            || !\is_array($command['amount'] ?? null) || !\is_string($command['evidence_id'] ?? null) || !\is_string($command['reason'] ?? null)
+            || trim($command['reason']) === '' || !\is_int($command['expected_version'] ?? null)) {
+            throw ContractViolation::validation('A leg request is {amount, evidence_id, reason, expected_version}.');
+        }
+        $amount = Money::fromContract($command['amount']);
+        $existing = $this->legByKey($tx, $escrowId, $key);
+        if ($existing !== null) {
+            if ($existing['kind'] === $kind && $existing['gross'] === $amount->toContract() && $existing['authorization']['evidence_id'] === $command['evidence_id']) {
+                return $existing; // a retried request: the same leg
+            }
+            throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for a different leg.');
+        }
+        [$row, $engine] = $this->load($tx, $escrowId);
+        if ($command['expected_version'] !== (int) $row['version']) {
+            throw new SiloKitException(ErrorCode::ConcurrencyConflict, 'The escrow changed; reload it and retry.');
+        }
+        $decision = $this->authorization->authorize(new PolicyRequest($actor, $kind === 'release' ? 'RELEASE' : 'REFUND', 'escrow', $row['escrow_id'],
+            $this->parties($actor, Id::of(IdType::Persona, $row['payer_persona_id']), Id::of(IdType::Persona, $row['payee_persona_id']))), sensitive: true);
+
+        $evidenced = Evidence::validate($evidence, $kind, $actor);
+        if ($evidence['evidence_id'] !== $command['evidence_id'] || !$evidenced->equals($amount) || $amount->currency->code !== $row['currency']) {
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'The evidence does not match this request.');
+        }
+        if ($kind === 'release' && $evidence['escrow_id'] !== $row['escrow_id']) {
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'The release evidence is for another escrow.');
+        }
+        if ($kind === 'refund' && ($evidence['source_funds'] !== 'escrow_held' || $evidence['payment_intent_id'] !== $row['payment_intent_id']
+            || $evidence['destination_is_original_payer'] !== true)) {
+            // Refunds to other destinations need a separate approved flow, not this one.
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'An escrow refund returns held funds to the original payment\'s payer.');
+        }
+        $beneficiary = $kind === 'release' ? $row['payee_persona_id'] : $row['payer_persona_id'];
+        if ($row['order_id'] !== null) {
+            FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Order, $row['order_id']);
+        }
+        FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Account, $beneficiary);
+
+        $legId = Id::generate(IdType::EscrowLeg)->value;
+        $engine->submitLeg($legId, $kind, $amount->minor);
+        $this->recordEvidence($tx, $evidence, $kind, $row['escrow_id'], $amount);
+        $auditId = $tx->audit()->record($actor, $kind === 'release' ? 'RELEASE' : 'REFUND', 'escrow', $row['escrow_id'], AuditResult::Success,
+            $command['reason'], null, ['escrow_leg_id' => $legId, 'gross' => $amount->toContract(), 'evidence_id' => $evidence['evidence_id']]);
+        $tx->connection()->prepare('INSERT INTO ecommerce_escrow_legs (escrow_leg_id, escrow_id, kind, gross_minor, currency, beneficiary_ref,
+                policy_decision_id, evidence_id, channel, audit_id, idempotency_key_hash)
+            VALUES (:id, :e, :k, :g, :c, :b, :d, :ev, :ch, :a, :h)')->execute(['id' => $legId, 'e' => $row['escrow_id'], 'k' => $kind,
+            'g' => (string) $amount->minor, 'c' => $amount->currency->code, 'b' => $beneficiary, 'd' => $decision->decisionId->value,
+            'ev' => $evidence['evidence_id'], 'ch' => $kind === 'release' ? 'internal' : 'provider', 'a' => $auditId, 'h' => $key->hash()]);
+        $this->setLeg($tx, $legId, 'submitted', null, null);
+        $this->post($tx, $actor, 'escrow_leg_submit', $legId, "Leg {$legId}", $row['held_account_id'], $row['in_flight_account_id'], $amount);
+        $this->save($tx, $actor, $row, $engine, $kind === 'release' ? 'RELEASE_STARTED' : 'REFUND_STARTED', [], ['escrow_leg_id' => $legId]);
+
+        if ($kind === 'release') {
+            [$row, $engine] = $this->load($tx, $escrowId);
+            $this->settle($tx, $actor, $row, $engine, $this->legRow($tx, Id::of(IdType::EscrowLeg, $legId)), null);
+        }
+
+        return $this->legRecord($tx, Id::of(IdType::EscrowLeg, $legId));
+    }
+
+    /** @param array<string, mixed> $row @param array<string, mixed> $leg */
+    private function settle(WorkTransaction $tx, SiloContext $actor, array $row, EscrowState $engine, array $leg, ?string $providerReference): void
+    {
+        $engine->legSucceeded($leg['escrow_leg_id']);
+        $gross = Money::of((int) $leg['gross_minor'], $leg['currency']);
+        if ($leg['kind'] === 'release') {
+            $wallet = $this->wallets->open($tx, $actor, Id::of(IdType::Persona, $row['payee_persona_id']), Currency::of($row['currency']));
+            FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Wallet, $wallet['wallet_id']);
+            $to = $wallet['available_account_id'];
+        } else {
+            $to = $this->ledger->ensureAccount($tx, $actor, 'custody:' . strtolower($row['currency']), 'asset', 'custody', $gross->currency)['account_id'];
+        }
+        $journal = $this->post($tx, $actor, 'escrow_leg_settle', $leg['escrow_leg_id'], "Leg {$leg['escrow_leg_id']} settled", $row['in_flight_account_id'], $to, $gross);
+        $this->setLeg($tx, $leg['escrow_leg_id'], 'succeeded', $providerReference, 'succeeded');
+        $saved = $this->save($tx, $actor, $row, $engine, 'LEG_SUCCEEDED', [], ['escrow_leg_id' => $leg['escrow_leg_id']]);
+        $this->event($tx, $actor, $leg['kind'] === 'release' ? 'EscrowReleased' : 'EscrowRefunded', $saved, $leg['kind'] === 'release'
+            ? ['escrow_id' => $row['escrow_id'], 'escrow_leg_id' => $leg['escrow_leg_id'], 'gross' => $gross->toContract(),
+                'fee' => Money::zero($gross->currency)->toContract(), 'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]
+            : ['escrow_id' => $row['escrow_id'], 'escrow_leg_id' => $leg['escrow_leg_id'], 'amount' => $gross->toContract(),
+                'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]);
+    }
+
+    /** @return array{0: array<string, mixed>, 1: EscrowState} */
+    private function load(WorkTransaction $tx, Id $escrowId): array
+    {
+        $row = $this->row($tx, $escrowId, true) ?? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown escrow.');
+
+        return [$row, $this->engine($tx, $row)];
+    }
+
+    /** @return array<string, mixed>|null */
+    private function row(WorkTransaction $tx, Id $escrowId, bool $lock): ?array
+    {
+        $q = $tx->connection()->prepare('SELECT *, expected_minor::text AS expected_minor, funded::text AS funded, held::text AS held,
+            released::text AS released, refunded::text AS refunded FROM ecommerce_escrows WHERE escrow_id = :id' . ($lock ? ' FOR UPDATE' : ''));
+        $q->execute(['id' => $escrowId->value]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed> $row */
+    private function engine(WorkTransaction $tx, array $row): EscrowState
+    {
+        $q = $tx->connection()->prepare('SELECT escrow_leg_id, kind, gross_minor::text AS gross, fee_minor::text AS fee, status FROM ecommerce_escrow_legs
+            WHERE escrow_id = :e AND status <> \'approved\' ORDER BY created_at, escrow_leg_id');
+        $q->execute(['e' => $row['escrow_id']]);
+        $legs = [];
+        foreach ($q->fetchAll(\PDO::FETCH_ASSOC) as $l) {
+            $legs[$l['escrow_leg_id']] = ['kind' => $l['kind'], 'gross' => (int) $l['gross'], 'fee' => (int) $l['fee'], 'status' => $l['status']];
+        }
+
+        return EscrowState::restore(Currency::of($row['currency']), $row['state'], ['funded' => $row['funded'], 'held' => $row['held'],
+            'released' => $row['released'], 'refunded' => $row['refunded'], 'fee_allocated' => '0', 'reversed' => '0', 'blocked' => '0', 'shortfall' => '0'], $legs);
+    }
+
+    /**
+     * @param array<string, mixed> $row @param array<string, string> $extra @param array<string, mixed> $auditAfter
+     * @return array<string, mixed> the saved escrow
+     */
+    private function save(WorkTransaction $tx, SiloContext $actor, array $row, EscrowState $engine, string $action, array $extra = [], array $auditAfter = []): array
+    {
+        $a = $engine->amounts();
+        $q = $tx->connection()->prepare('UPDATE ecommerce_escrows SET state = :s, funded = :f, held = :h, released = :rl, refunded = :rf,
+                version = version + 1, payment_intent_id = COALESCE(:pin, payment_intent_id) WHERE escrow_id = :id AND version = :v');
+        $q->execute(['s' => $engine->state, 'f' => $a['funded'], 'h' => $a['held'], 'rl' => $a['released'], 'rf' => $a['refunded'],
+            'pin' => $extra['payment_intent_id'] ?? null, 'id' => $row['escrow_id'], 'v' => $row['version']]);
+        if ($q->rowCount() !== 1) {
+            throw new SiloKitException(ErrorCode::ConcurrencyConflict, 'The escrow changed concurrently; retry.');
+        }
+        $tx->audit()->record($actor, $action, 'escrow', $row['escrow_id'], AuditResult::Success, null,
+            ['state' => $row['state']], ['state' => $engine->state, 'amounts' => $a] + $auditAfter);
+
+        return $this->escrow($tx, Id::of(IdType::Escrow, $row['escrow_id']));
+    }
+
+    /** @return array<string, mixed> the journal */
+    private function post(WorkTransaction $tx, SiloContext $actor, string $type, string $ref, string $description, string $debit, string $credit, Money $amount): array
+    {
+        return $this->ledger->post($tx, $actor, JournalCommand::fromContract(['transaction_ref' => ['type' => $type, 'id' => $ref], 'description' => $description,
+            'lines' => [['account_id' => $debit, 'direction' => 'debit', 'amount' => $amount->toContract()],
+                ['account_id' => $credit, 'direction' => 'credit', 'amount' => $amount->toContract()]], 'reverses_journal_id' => null, 'fx' => null]));
+    }
+
+    /** @param array<string, mixed> $evidence */
+    private function recordEvidence(WorkTransaction $tx, array $evidence, string $operation, string $escrowId, Money $amount): void
+    {
+        $q = $tx->connection()->prepare('SELECT 1 FROM ecommerce_evidence WHERE evidence_id = :id');
+        $q->execute(['id' => $evidence['evidence_id']]);
+        if ($q->fetchColumn() !== false) {
+            throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'This evidence was already used.');
+        }
+        $tx->connection()->prepare('INSERT INTO ecommerce_evidence (evidence_id, operation, escrow_id, amount_minor, currency, record)
+            VALUES (:id, :op, :e, :m, :c, :r::jsonb)')->execute(['id' => $evidence['evidence_id'], 'op' => $operation, 'e' => $escrowId,
+            'm' => (string) $amount->minor, 'c' => $amount->currency->code, 'r' => json_encode($evidence, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)]);
+    }
+
+    private function setLeg(WorkTransaction $tx, string $legId, string $status, ?string $providerReference, ?string $result): void
+    {
+        $tx->connection()->prepare('UPDATE ecommerce_escrow_legs SET status = :s, provider_reference = COALESCE(:p, provider_reference), result = COALESCE(:r, result)
+            WHERE escrow_leg_id = :id')->execute(['s' => $status, 'p' => $providerReference, 'r' => $result, 'id' => $legId]);
+    }
+
+    /** @return array<string, mixed>|null */
+    private function legRow(WorkTransaction $tx, Id $legId): ?array
+    {
+        $q = $tx->connection()->prepare('SELECT *, gross_minor::text AS gross_minor, fee_minor::text AS fee_minor FROM ecommerce_escrow_legs WHERE escrow_leg_id = :id');
+        $q->execute(['id' => $legId->value]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? null : $row;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function legByKey(WorkTransaction $tx, Id $escrowId, IdempotencyKey $key): ?array
+    {
+        $q = $tx->connection()->prepare('SELECT escrow_leg_id FROM ecommerce_escrow_legs WHERE escrow_id = :e AND idempotency_key_hash = :h');
+        $q->execute(['e' => $escrowId->value, 'h' => $key->hash()]);
+        $id = $q->fetchColumn();
+
+        return $id === false ? null : $this->legRecord($tx, Id::of(IdType::EscrowLeg, (string) $id));
+    }
+
+    /** @return array<string, mixed> contracts escrow/leg */
+    private function legRecord(WorkTransaction $tx, Id $legId): array
+    {
+        $l = $this->legRow($tx, $legId) ?? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown leg.');
+
+        return [
+            'escrow_leg_id' => $l['escrow_leg_id'],
+            'escrow_id' => $l['escrow_id'],
+            'kind' => $l['kind'],
+            'gross' => ['amount' => $l['gross_minor'], 'currency' => $l['currency']],
+            'fee' => ['amount' => $l['fee_minor'], 'currency' => $l['currency']],
+            'beneficiary_ref' => $l['beneficiary_ref'],
+            'authorization' => ['policy_decision_id' => $l['policy_decision_id'], 'evidence_id' => $l['evidence_id']],
+            'status' => $l['status'],
+            'channel' => $l['channel'],
+            'provider_reference' => $l['provider_reference'],
+            'result' => $l['result'],
+            'audit_id' => $l['audit_id'],
+            'idempotency_key_hash' => $l['idempotency_key_hash'],
+        ];
+    }
+
+    /** @param array<string, mixed> $escrow @param array<string, mixed> $data */
+    private function event(WorkTransaction $tx, SiloContext $actor, string $type, array $escrow, array $data): void
+    {
+        $tx->outbox()->add(new EventEnvelope(Id::generate(IdType::Event), $type, 1, Scope::silo($actor->siloId), 'escrow', $escrow['escrow_id'],
+            $escrow['version'], $this->clock->now(), 'module-ecommerce', $actor->correlationId, null, $actor->requestId, $data));
+    }
+
+    /** @return array<string, bool> */
+    private function parties(SiloContext $actor, Id $payer, Id $payee): array
+    {
+        $me = $actor->principal->personaId?->value;
+
+        return ['is_payer' => $me === $payer->value, 'is_payee' => $me === $payee->value];
+    }
+
+    private static function ts(string $value): string
+    {
+        return \SiloKit\Contracts\Time\Timestamp::fromDateTime(new \DateTimeImmutable($value))->toString();
+    }
+}
