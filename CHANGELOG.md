@@ -2,6 +2,12 @@
 
 ## Unreleased (0.1.0-dev)
 
+- Payments (silo migration 0005): `PaymentIntents` (test mode only), `Webhooks` (spec 3.4.1 checks,
+  quarantine, deduplication, Sniffer Dog reporting), `ProviderAdapter`, `TestProvider`. Webhooks only
+  request verification; the provider's API confirms collection and funds the escrow. Found while
+  testing: an arrow function captured the webhook checks before they ran, so every record said
+  `not_run` (fixed); and a hard-coded test secret that Sniffer Dog's install scan rightly flagged.
+  63 tests.
 - Disputes (silo migration 0004): open, resolve (release and/or refund through the common leg path,
   evidence recorded from the approved resolution), withdraw (F9); post-release cases; one open
   in-escrow dispute per escrow. 56 tests.

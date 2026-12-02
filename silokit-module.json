@@ -20,18 +20,26 @@
       "id": "ecommerce.escrow",
       "extension_contract": "SiloKit\\Ecommerce\\Escrow\\Escrows",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.payments",
+      "extension_contract": "SiloKit\\Ecommerce\\Payment\\PaymentIntents",
+      "extension_contract_version": "0.1.0"
     }
   ],
   "permissions": {
     "database": "via_core_repositories",
     "network_hosts": [],
-    "secrets": [],
+    "secrets": [
+      "vault://payments/webhooks"
+    ],
     "actions": [
       "APPROVE",
       "CREATE",
       "DISPUTE",
       "OPEN_ACCOUNT",
       "POST_JOURNAL",
+      "RECEIVE_WEBHOOK",
       "REFUND",
       "RELEASE",
       "REVERSE_JOURNAL",

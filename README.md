@@ -29,7 +29,7 @@ The Ledger is internal: callers (escrow, wallets, payments) authorize each money
 Policy; the Ledger records, audits and refuses anything that doesn't balance. Balances are computed
 from posted lines (the Ledger is authoritative).
 
-Tests: 56, including 22 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
+Tests: 63, including 29 against PostgreSQL 16 and the 21 escrow conformance scenarios as a non-superuser role. Every database safeguard and
 the key code checks were removed one at a time to confirm a test fails. The module passes Sniffer
 Dog's install scan, SQL migrations included.
 
@@ -98,10 +98,32 @@ linked post-release case and the escrow's history isn't rewritten (6.5.6). One o
 per escrow (database). While a provider leg is in flight a dispute waits for its outcome: the
 contracts leg machine can't yet cancel a submitted leg (open contract item).
 
+## Built so far: payments (spec 3.4.1, 6.1, 6.7)
+
+**A webhook never moves money.** A provider's signature is not proof of collection (spec 6.7), so:
+
+1. `Webhooks::process()` runs the spec 3.4.1 checks in order: route active for this Silo, secret from
+   the vault, signature over the raw bytes, replay window, the intent in this Silo (row-level
+   security: another Silo's intent doesn't exist here), provider account, amount and currency, a known
+   status event, and deduplication by provider, account, event id and type. Anything that fails is
+   quarantined with the failed check recorded; bad signatures and replays are reported to Sniffer Dog
+   (fake-webhook rule). A webhook that passes is recorded and only **requests verification**.
+2. `PaymentIntents::verify()` reads the provider's API outside any transaction, then applies the
+   answer in one: collected (matching account, reference, amount, currency and custody) verifies the
+   intent and funds the escrow with `provider_api` evidence that references a real Policy decision and
+   Audit record; failed fails the funding attempt; a timeout is `unknown`, never a failure, and blocks
+   cancellation until reconciled. A collection is applied once; money for a cancelled escrow goes to
+   unallocated funds, once.
+
+Intents take the escrow's amount, never the caller's. **Only test mode exists**: a live adapter is
+refused (`REAL_MONEY_BLOCKED`) and the database has no live mode (spec 19). `TestProvider` is the
+only adapter: HMAC-signed webhooks, a 5-minute replay window, no network, and an in-memory "API"
+for tests. Raw webhook bodies aren't stored, only their digest.
+
 ## Not built yet
 
-Withdrawable balances and withdrawals (6.7), refunds of unallocated funds, payment
-orchestration and test provider adapters (6.1, 6.7), orders and catalogue, fees and splits, and the
+Withdrawable balances and withdrawals (6.7), refunds of unallocated funds, settlement and provider
+reconciliation runs (6.1, 12.2.2), the Hub side of webhook routing (Core), orders and catalogue, fees and splits, and the
 Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
 `module-security`).
 
