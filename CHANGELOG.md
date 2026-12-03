@@ -2,6 +2,8 @@
 
 ## Unreleased (0.1.0-dev)
 
+- `PaymentIntents::createForOrder()`: contracts `payment/create-intent-request` (`order_id`, provider,
+  account). Only the order's buyer, only while it awaits payment; the escrow and amount come from the order.
 - `EcommerceModule`: the provider Core boots from silokit.yaml (D36). An application gets the financial
   engine as `$kit->extension('ecommerce')` (orders, payments, escrows, wallets, fees, payouts,
   shortfalls, gig escrows), sharing Core's units of work, Policy, freeze checks and signals.

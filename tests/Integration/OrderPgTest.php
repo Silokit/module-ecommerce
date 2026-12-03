@@ -140,8 +140,11 @@ final class OrderPgTest extends PgTestCase implements FreezeCheck, WebhookSecret
     private function pay(array $order): array
     {
         $this->as($this->buyer, fn ($tx, $who) => $this->orders->checkout($tx, $who, $this->id($order)));
-        $escrowId = (string) self::$admin->query("SELECT escrow_id FROM ecommerce_orders WHERE order_id = '{$order['order_id']}'")->fetchColumn();
-        $intent = $this->as($this->buyer, fn ($tx, $who) => $this->intents->create($tx, $who, Id::of(IdType::Escrow, $escrowId), TestProvider::NAME, $this->account));
+        $pay = ['order_id' => $order['order_id'], 'provider' => TestProvider::NAME, 'provider_account_id' => $this->account->value];
+        self::assertSame('POLICY_DENIED', self::code(fn () => $this->as($this->seller, fn ($tx, $who) => $this->intents->createForOrder($tx, $who, $pay))), 'only the buyer pays');
+        $intent = $this->as($this->buyer, fn ($tx, $who) => $this->intents->createForOrder($tx, $who, $pay));
+        self::assertSame('INVALID_TRANSITION', self::code(fn () => $this->as($this->buyer, fn ($tx, $who) => $this->intents->createForOrder($tx, $who, $pay))),
+            'one payment attempt at a time');
         $ref = $this->provider->startCollection($intent);
         $this->as($this->system, fn ($tx, $who) => $this->intents->submitted($tx, $who, Id::of(IdType::PaymentIntent, $intent['payment_intent_id']), $ref));
         [$body, $headers] = TestProvider::signed(['id' => 'evt_' . bin2hex(random_bytes(5)), 'type' => 'collection_confirmed', 'account' => $this->account->value,

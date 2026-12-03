@@ -67,6 +67,38 @@ final class PaymentIntents
         return $this->intent($tx, $id);
     }
 
+    /**
+     * contracts payment/create-intent-request: pay for an order. Only the order's buyer, only while it
+     * awaits payment; the escrow and the amount come from the order, never from the caller.
+     *
+     * @param array{order_id: string, provider: string, provider_account_id: string} $request
+     * @return array<string, mixed> contracts payment/intent
+     */
+    public function createForOrder(WorkTransaction $tx, SiloContext $buyer, array $request): array
+    {
+        $keys = array_keys($request);
+        sort($keys);
+        if ($keys !== ['order_id', 'provider', 'provider_account_id']) {
+            throw ContractViolation::validation('A payment request is {order_id, provider, provider_account_id}.');
+        }
+        $orderId = Id::of(IdType::Order, (string) $request['order_id']);
+        $q = $tx->connection()->prepare('SELECT status, buyer_persona_id, escrow_id FROM ecommerce_orders WHERE order_id = :o');
+        $q->execute(['o' => $orderId->value]);
+        $order = $q->fetch(\PDO::FETCH_ASSOC);
+        if ($order === false) {
+            throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown order.');
+        }
+        if ($order['buyer_persona_id'] !== $buyer->principal->personaId?->value) {
+            throw new SiloKitException(ErrorCode::PolicyDenied, 'Only the buyer pays for an order.');
+        }
+        if ($order['status'] !== 'awaiting_payment' || $order['escrow_id'] === null) {
+            throw new SiloKitException(ErrorCode::InvalidTransition, "The order is {$order['status']}; check out first.");
+        }
+
+        return $this->create($tx, $buyer, Id::of(IdType::Escrow, (string) $order['escrow_id']), (string) $request['provider'],
+            Id::of(IdType::ProviderAccount, (string) $request['provider_account_id']));
+    }
+
     /** The provider accepted the collection (its reference recorded): created -> pending. @return array<string, mixed> */
     public function submitted(WorkTransaction $tx, SiloContext $actor, Id $intentId, string $providerReference): array
     {
