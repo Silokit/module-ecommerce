@@ -161,6 +161,22 @@ payouts and releases stay off until all pass, and a run that can't complete coun
 damage the data the way a bad restore could (as the owner, with triggers off) and confirm each kind
 of damage is found on its own.
 
+## Built so far: paying for gigs through escrow (contracts rules `gig.*`)
+
+`GigEscrows` implements `module-core-contracts`' `Escrow\ConditionalEscrows`, the port `module-gigs`
+(Gate 3) will use. It's ready ahead of `module-gigs`, which doesn't exist yet. Callers name an escrow,
+its gig and an idempotency key, and never hand in evidence. The engine builds release and refund
+evidence from its own rows, then the leg goes through `Escrows` like any other: Policy, freezes,
+evidence used once, Ledger.
+- **Bound to the gig.** Every step refuses an escrow whose `gig_id` isn't the named gig. Order escrows
+  aren't reachable through the port. The database keeps `gig_id` fixed once set, and refuses an escrow
+  for both an order and a gig (silo migration 0011).
+- **Bound to the party.** Only the payer funds and approves (approval releases everything held, to the
+  payee's wallet). Only the payee agrees to a refund (a provider leg, in flight until the provider
+  answers). Only the two parties dispute.
+- **All or nothing.** A refused release (a freeze, Policy) rolls the approval back with it. A retried
+  approval or refund with the same key returns the same leg.
+
 ## Gate 2 proof tests (contracts `conformance/proof-tests.yaml`)
 
 | Proof test | Status |
@@ -180,9 +196,8 @@ for F3.
 
 ## Not built yet
 
-Refunds of unallocated funds, settlement status, Core's `RecoveryPause` implementation, the Hub side of webhook routing (Core), fees and splits (F2), and the
-Gate 2 acceptance test (a complete simulated transaction passing the financial invariants, joined with
-`module-security`).
+Refunds of unallocated funds, settlement status, Core's `RecoveryPause` implementation, the Hub side of
+webhook routing (Core), fees and splits (F2), chargebacks (F3), and `module-gigs` itself (Gate 3).
 
 ## Develop
 

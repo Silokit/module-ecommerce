@@ -2,6 +2,10 @@
 
 ## Unreleased (0.1.0-dev)
 
+- `Escrow\GigEscrows` implements `ConditionalEscrows` (contracts rules `gig.*`): gig escrows bound to
+  their gig and parties, with engine-built evidence. Escrows carry `gig_id` (contracts escrow 0.3.0;
+  silo migration 0011 adds the column, the one-purpose check and a trigger keeping `gig_id` fixed).
+  Contracts pinned at `bd5799c`.
 - Orders report to Sniffer Dog before Policy and before any audit record in the transaction, so a
   freeze Sniffer Dog decides on is audited in its own session without waiting on this transaction.
 - Fix: "the latest reconciliation run" is now the latest recorded (silo migration 0010,

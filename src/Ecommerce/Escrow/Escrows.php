@@ -51,11 +51,14 @@ final class Escrows
     }
 
     /** @return array<string, mixed> contracts escrow/escrow */
-    public function create(WorkTransaction $tx, SiloContext $actor, Id $payer, Id $payee, Money $expected, ?Id $orderId = null): array
+    public function create(WorkTransaction $tx, SiloContext $actor, Id $payer, Id $payee, Money $expected, ?Id $orderId = null, ?Id $gigId = null): array
     {
         if ($payer->type !== IdType::Persona || $payee->type !== IdType::Persona || $payer->equals($payee) || $expected->isZero()
-            || ($orderId !== null && $orderId->type !== IdType::Order)) {
+            || ($orderId !== null && $orderId->type !== IdType::Order) || ($gigId !== null && $gigId->type !== IdType::Gig)) {
             throw ContractViolation::validation('An escrow has a payer and a different payee (personas) and a positive expected amount.');
+        }
+        if ($orderId !== null && $gigId !== null) {
+            throw ContractViolation::validation('An escrow pays for one order or one gig, not both.');
         }
         $this->authorization->authorize(new PolicyRequest($actor, 'CREATE', 'escrow', null, $this->parties($actor, $payer, $payee)), sensitive: true);
         $id = Id::generate(IdType::Escrow)->value;
@@ -65,10 +68,10 @@ final class Escrows
             $accounts[$purpose] = $this->ledger->openAccount($tx, $actor, "{$code}:{$purpose}", 'liability', 'escrow_liability', $expected->currency)['account_id'];
         }
         $tx->audit()->record($actor, 'CREATE', 'escrow', $id, AuditResult::Success, null, null,
-            ['payer' => $payer->value, 'payee' => $payee->value, 'expected' => $expected->toContract(), 'order_id' => $orderId?->value]);
-        $tx->connection()->prepare('INSERT INTO ecommerce_escrows (escrow_id, order_id, payer_persona_id, payee_persona_id, currency, expected_minor,
-                funding_account_id, held_account_id, in_flight_account_id) VALUES (:id, :order, :payer, :payee, :cur, :exp, :f, :h, :i)')
-            ->execute(['id' => $id, 'order' => $orderId?->value, 'payer' => $payer->value, 'payee' => $payee->value, 'cur' => $expected->currency->code,
+            ['payer' => $payer->value, 'payee' => $payee->value, 'expected' => $expected->toContract(), 'order_id' => $orderId?->value, 'gig_id' => $gigId?->value]);
+        $tx->connection()->prepare('INSERT INTO ecommerce_escrows (escrow_id, order_id, gig_id, payer_persona_id, payee_persona_id, currency, expected_minor,
+                funding_account_id, held_account_id, in_flight_account_id) VALUES (:id, :order, :gig, :payer, :payee, :cur, :exp, :f, :h, :i)')
+            ->execute(['id' => $id, 'order' => $orderId?->value, 'gig' => $gigId?->value, 'payer' => $payer->value, 'payee' => $payee->value, 'cur' => $expected->currency->code,
                 'exp' => (string) $expected->minor, 'f' => $accounts['funding'], 'h' => $accounts['held'], 'i' => $accounts['in_flight']]);
 
         return $this->escrow($tx, Id::of(IdType::Escrow, $id));
@@ -336,6 +339,20 @@ final class Escrows
             'withdrawal' => $d['withdrawal'] === null ? null : json_decode((string) $d['withdrawal'], true, 8, JSON_THROW_ON_ERROR)];
     }
 
+    /** The leg an idempotency key already started on this escrow, if any. @return array<string, mixed>|null contracts escrow/leg */
+    public function legForKey(WorkTransaction $tx, Id $escrowId, IdempotencyKey $key): ?array
+    {
+        return $this->legByKey($tx, $escrowId, $key);
+    }
+
+    /** @return array{payer: string, payee: string, gig_id: ?string, payment_intent_id: ?string} who an escrow is between and what it serves */
+    public function between(WorkTransaction $tx, Id $escrowId): array
+    {
+        $row = $this->row($tx, $escrowId, false) ?? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown escrow.');
+
+        return ['payer' => $row['payer_persona_id'], 'payee' => $row['payee_persona_id'], 'gig_id' => $row['gig_id'], 'payment_intent_id' => $row['payment_intent_id']];
+    }
+
     /** @return array<string, mixed> contracts escrow/escrow */
     public function escrow(WorkTransaction $tx, Id $escrowId): array
     {
@@ -346,6 +363,7 @@ final class Escrows
             'escrow_id' => $row['escrow_id'],
             'silo_id' => $row['silo_id'],
             'order_id' => $row['order_id'],
+            'gig_id' => $row['gig_id'],
             'expected' => ['amount' => $row['expected_minor'], 'currency' => $row['currency']],
             'state' => $row['state'],
             'amounts' => $engine->amounts(),
