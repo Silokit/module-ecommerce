@@ -2,6 +2,9 @@
 
 ## Unreleased (0.1.0-dev)
 
+- `EcommerceModule`: the provider Core boots from silokit.yaml (D36). An application gets the financial
+  engine as `$kit->extension('ecommerce')` (orders, payments, escrows, wallets, fees, payouts,
+  shortfalls, gig escrows), sharing Core's units of work, Policy, freeze checks and signals.
 - **Chargebacks (F3, approved 3 Dec 2026; PT19).** `EscrowState` reversal notify/confirm/reject, blocks
   per case, and failed legs covering shortfall; `Escrows::notifyReversal/confirmReversal/rejectReversal`
   with journals and the seller's `reversal_receivable`; `Escrow\Shortfalls` (collect, never below
