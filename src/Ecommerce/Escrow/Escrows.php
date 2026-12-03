@@ -23,6 +23,7 @@ use SiloKit\Contracts\Security\FreezeCheck;
 use SiloKit\Contracts\Security\FreezeGuard;
 use SiloKit\Contracts\Security\FreezeScope;
 use SiloKit\Contracts\Time\Clock;
+use SiloKit\Ecommerce\Fee\Fees;
 use SiloKit\Ecommerce\Ledger\JournalCommand;
 use SiloKit\Ecommerce\Ledger\Ledger;
 use SiloKit\Ecommerce\Wallet\Wallets;
@@ -47,6 +48,7 @@ final class Escrows
         private readonly Authorization $authorization,
         private readonly FreezeCheck $freezes,
         private readonly Clock $clock,
+        private readonly ?Fees $fees = null,
     ) {
     }
 
@@ -69,9 +71,10 @@ final class Escrows
         }
         $tx->audit()->record($actor, 'CREATE', 'escrow', $id, AuditResult::Success, null, null,
             ['payer' => $payer->value, 'payee' => $payee->value, 'expected' => $expected->toContract(), 'order_id' => $orderId?->value, 'gig_id' => $gigId?->value]);
-        $tx->connection()->prepare('INSERT INTO ecommerce_escrows (escrow_id, order_id, gig_id, payer_persona_id, payee_persona_id, currency, expected_minor,
-                funding_account_id, held_account_id, in_flight_account_id) VALUES (:id, :order, :gig, :payer, :payee, :cur, :exp, :f, :h, :i)')
-            ->execute(['id' => $id, 'order' => $orderId?->value, 'gig' => $gigId?->value, 'payer' => $payer->value, 'payee' => $payee->value, 'cur' => $expected->currency->code,
+        $rule = $this->fees?->inForce($tx, $expected->currency); // the fee rule in force now is pinned to this escrow (F2)
+        $tx->connection()->prepare('INSERT INTO ecommerce_escrows (escrow_id, order_id, gig_id, fee_rule_id, fee_rule_version, payer_persona_id, payee_persona_id, currency, expected_minor,
+                funding_account_id, held_account_id, in_flight_account_id) VALUES (:id, :order, :gig, :fr, :frv, :payer, :payee, :cur, :exp, :f, :h, :i)')
+            ->execute(['id' => $id, 'order' => $orderId?->value, 'gig' => $gigId?->value, 'fr' => $rule[0] ?? null, 'frv' => $rule[1] ?? null, 'payer' => $payer->value, 'payee' => $payee->value, 'cur' => $expected->currency->code,
                 'exp' => (string) $expected->minor, 'f' => $accounts['funding'], 'h' => $accounts['held'], 'i' => $accounts['in_flight']]);
 
         return $this->escrow($tx, Id::of(IdType::Escrow, $id));
@@ -367,7 +370,7 @@ final class Escrows
             'expected' => ['amount' => $row['expected_minor'], 'currency' => $row['currency']],
             'state' => $row['state'],
             'amounts' => $engine->amounts(),
-            'fee_rule_id' => null,
+            'fee_rule_id' => $row['fee_rule_id'],
             'version' => (int) $row['version'],
             'open_case_ids' => [],
             'created_at' => self::ts($row['created_at']),
@@ -441,14 +444,15 @@ final class Escrows
         FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Account, $beneficiary);
 
         $legId = Id::generate(IdType::EscrowLeg)->value;
-        $engine->submitLeg($legId, $kind, $amount->minor);
+        $fee = $kind === 'release' ? $this->legFee($tx, $row, $amount) : 0;
+        $engine->submitLeg($legId, $kind, $amount->minor, $fee);
         $this->recordEvidence($tx, $evidence, $kind, $row['escrow_id'], $amount);
         $auditId = $tx->audit()->record($actor, $kind === 'release' ? 'RELEASE' : 'REFUND', 'escrow', $row['escrow_id'], AuditResult::Success,
             $reason, null, ['escrow_leg_id' => $legId, 'gross' => $amount->toContract(), 'evidence_id' => $evidence['evidence_id']]);
-        $tx->connection()->prepare('INSERT INTO ecommerce_escrow_legs (escrow_leg_id, escrow_id, kind, gross_minor, currency, beneficiary_ref,
+        $tx->connection()->prepare('INSERT INTO ecommerce_escrow_legs (escrow_leg_id, escrow_id, kind, gross_minor, fee_minor, currency, beneficiary_ref,
                 policy_decision_id, evidence_id, channel, audit_id, idempotency_key_hash)
-            VALUES (:id, :e, :k, :g, :c, :b, :d, :ev, :ch, :a, :h)')->execute(['id' => $legId, 'e' => $row['escrow_id'], 'k' => $kind,
-            'g' => (string) $amount->minor, 'c' => $amount->currency->code, 'b' => $beneficiary, 'd' => $decisionId,
+            VALUES (:id, :e, :k, :g, :fee, :c, :b, :d, :ev, :ch, :a, :h)')->execute(['id' => $legId, 'e' => $row['escrow_id'], 'k' => $kind,
+            'g' => (string) $amount->minor, 'fee' => (string) $fee, 'c' => $amount->currency->code, 'b' => $beneficiary, 'd' => $decisionId,
             'ev' => $evidence['evidence_id'], 'ch' => $kind === 'release' ? 'internal' : 'provider', 'a' => $auditId, 'h' => $keyHash]);
         $this->setLeg($tx, $legId, 'submitted', null, null);
         $this->post($tx, $actor, 'escrow_leg_submit', $legId, "Leg {$legId}", $row['held_account_id'], $row['in_flight_account_id'], $amount);
@@ -468,19 +472,33 @@ final class Escrows
     {
         $engine->legSucceeded($leg['escrow_leg_id']);
         $gross = Money::of((int) $leg['gross_minor'], $leg['currency']);
+        $fee = Money::of((int) $leg['fee_minor'], $leg['currency']);
+        $credits = [];
         if ($leg['kind'] === 'release') {
             $wallet = $this->wallets->open($tx, $actor, Id::of(IdType::Persona, $row['payee_persona_id']), Currency::of($row['currency']));
             FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Wallet, $wallet['wallet_id']);
-            $to = $wallet['available_account_id'];
+            $credits[] = [$wallet['available_account_id'], $gross->minus($fee)];
+            if (!$fee->isZero()) {
+                $fees = $this->fees ?? throw new \LogicException('A leg carries a fee but no fee service is configured.');
+                $credits[] = [$fees->payableAccount($tx, $actor, $gross->currency), $fee];
+            }
         } else {
-            $to = $this->ledger->ensureAccount($tx, $actor, 'custody:' . strtolower($row['currency']), 'asset', 'custody', $gross->currency)['account_id'];
+            $credits[] = [$this->ledger->ensureAccount($tx, $actor, 'custody:' . strtolower($row['currency']), 'asset', 'custody', $gross->currency)['account_id'], $gross];
         }
-        $journal = $this->post($tx, $actor, 'escrow_leg_settle', $leg['escrow_leg_id'], "Leg {$leg['escrow_leg_id']} settled", $row['in_flight_account_id'], $to, $gross);
+        $journal = $this->ledger->post($tx, $actor, JournalCommand::fromContract(['transaction_ref' => ['type' => 'escrow_leg_settle', 'id' => $leg['escrow_leg_id']],
+            'description' => "Leg {$leg['escrow_leg_id']} settled", 'reverses_journal_id' => null, 'fx' => null,
+            'lines' => [['account_id' => $row['in_flight_account_id'], 'direction' => 'debit', 'amount' => $gross->toContract()],
+                ...array_map(static fn (array $c): array => ['account_id' => $c[0], 'direction' => 'credit', 'amount' => $c[1]->toContract()], $credits)]]));
+        if (!$fee->isZero()) {
+            $tx->connection()->prepare('INSERT INTO ecommerce_fee_entitlements (fee_entitlement_id, escrow_id, escrow_leg_id, amount_minor, currency, journal_id)
+                VALUES (:id, :e, :l, :m, :c, :j)')->execute(['id' => Id::generate(IdType::FeeEntitlement)->value, 'e' => $row['escrow_id'],
+                'l' => $leg['escrow_leg_id'], 'm' => (string) $fee->minor, 'c' => $fee->currency->code, 'j' => $journal['journal_id']]);
+        }
         $this->setLeg($tx, $leg['escrow_leg_id'], 'succeeded', $providerReference, 'succeeded');
         $saved = $this->save($tx, $actor, $row, $engine, 'LEG_SUCCEEDED', [], ['escrow_leg_id' => $leg['escrow_leg_id']]);
         $this->event($tx, $actor, $leg['kind'] === 'release' ? 'EscrowReleased' : 'EscrowRefunded', $saved, $leg['kind'] === 'release'
             ? ['escrow_id' => $row['escrow_id'], 'escrow_leg_id' => $leg['escrow_leg_id'], 'gross' => $gross->toContract(),
-                'fee' => Money::zero($gross->currency)->toContract(), 'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]
+                'fee' => $fee->toContract(), 'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]
             : ['escrow_id' => $row['escrow_id'], 'escrow_leg_id' => $leg['escrow_leg_id'], 'amount' => $gross->toContract(),
                 'journal_id' => $journal['journal_id'], 'resulting_state' => $saved['state']]);
     }
@@ -525,6 +543,30 @@ final class Escrows
                 'blocked_by_reversal' => false, 'active_freeze' => false, 'unresolved_provider_outcome' => false]);
     }
 
+    /**
+     * The fee for the next release leg under the escrow's pinned rule (rule fee.cumulative): the fee
+     * on the cumulative released gross minus the fees already charged. No rule, no fee.
+     *
+     * @param array<string, mixed> $row
+     */
+    private function legFee(WorkTransaction $tx, array $row, Money $gross): int
+    {
+        if ($row['fee_rule_id'] === null) {
+            return 0;
+        }
+        $fees = $this->fees ?? throw new \LogicException('This escrow has a fee rule but no fee service is configured.');
+        $rule = $fees->rule($tx, $row['fee_rule_id'], $row['fee_rule_version']);
+        if ($rule->currency !== null && $rule->currency->code !== $gross->currency->code) {
+            throw ContractViolation::validation('The fee rule is in another currency.');
+        }
+        $q = $tx->connection()->prepare("SELECT COALESCE(sum(gross_minor), 0)::text, COALESCE(sum(fee_minor), 0)::text FROM ecommerce_escrow_legs
+            WHERE escrow_id = :e AND kind = 'release' AND status = 'succeeded'");
+        $q->execute(['e' => $row['escrow_id']]);
+        [$released, $charged] = $q->fetch(\PDO::FETCH_NUM);
+
+        return $rule->legFee((int) $released, (int) $charged, $gross->minor);
+    }
+
     /** @return array{0: array<string, mixed>, 1: EscrowState} */
     private function load(WorkTransaction $tx, Id $escrowId): array
     {
@@ -537,7 +579,7 @@ final class Escrows
     private function row(WorkTransaction $tx, Id $escrowId, bool $lock): ?array
     {
         $q = $tx->connection()->prepare('SELECT *, expected_minor::text AS expected_minor, funded::text AS funded, held::text AS held,
-            released::text AS released, refunded::text AS refunded FROM ecommerce_escrows WHERE escrow_id = :id' . ($lock ? ' FOR UPDATE' : ''));
+            released::text AS released, refunded::text AS refunded, fee_allocated::text AS fee_allocated FROM ecommerce_escrows WHERE escrow_id = :id' . ($lock ? ' FOR UPDATE' : ''));
         $q->execute(['id' => $escrowId->value]);
         $row = $q->fetch(\PDO::FETCH_ASSOC);
 
@@ -556,7 +598,7 @@ final class Escrows
         }
 
         return EscrowState::restore(Currency::of($row['currency']), $row['state'], ['funded' => $row['funded'], 'held' => $row['held'],
-            'released' => $row['released'], 'refunded' => $row['refunded'], 'fee_allocated' => '0', 'reversed' => '0', 'blocked' => '0', 'shortfall' => '0'], $legs);
+            'released' => $row['released'], 'refunded' => $row['refunded'], 'fee_allocated' => $row['fee_allocated'], 'reversed' => '0', 'blocked' => '0', 'shortfall' => '0'], $legs);
     }
 
     /**
@@ -566,9 +608,9 @@ final class Escrows
     private function save(WorkTransaction $tx, SiloContext $actor, array $row, EscrowState $engine, string $action, array $extra = [], array $auditAfter = []): array
     {
         $a = $engine->amounts();
-        $q = $tx->connection()->prepare('UPDATE ecommerce_escrows SET state = :s, funded = :f, held = :h, released = :rl, refunded = :rf,
+        $q = $tx->connection()->prepare('UPDATE ecommerce_escrows SET state = :s, funded = :f, held = :h, released = :rl, refunded = :rf, fee_allocated = :fa,
                 version = version + 1, payment_intent_id = COALESCE(:pin, payment_intent_id) WHERE escrow_id = :id AND version = :v');
-        $q->execute(['s' => $engine->state, 'f' => $a['funded'], 'h' => $a['held'], 'rl' => $a['released'], 'rf' => $a['refunded'],
+        $q->execute(['s' => $engine->state, 'f' => $a['funded'], 'h' => $a['held'], 'rl' => $a['released'], 'rf' => $a['refunded'], 'fa' => $a['fee_allocated'],
             'pin' => $extra['payment_intent_id'] ?? null, 'id' => $row['escrow_id'], 'v' => $row['version']]);
         if ($q->rowCount() !== 1) {
             throw new SiloKitException(ErrorCode::ConcurrencyConflict, 'The escrow changed concurrently; retry.');

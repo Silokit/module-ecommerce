@@ -53,6 +53,7 @@ abstract class PgTestCase extends TestCase
         self::$admin->exec('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO ' . self::$role);
         self::$admin->exec('GRANT UPDATE (status) ON ecommerce_accounts TO ' . self::$role);
         self::$admin->exec('GRANT UPDATE ON ecommerce_authorization_balances, ecommerce_reservations, ecommerce_escrows, ecommerce_escrow_legs, ecommerce_evidence, ecommerce_disputes, ecommerce_payment_intents, ecommerce_webhook_events, ecommerce_orders, ecommerce_products, ecommerce_reconciliation_runs, ecommerce_payouts TO ' . self::$role);
+        self::$admin->exec('GRANT UPDATE (collection_status, collection_journal_id, platform_wallet_id) ON ecommerce_fee_entitlements TO ' . self::$role);
         self::$admin->exec('GRANT UPDATE ON silokit_outbox_messages TO ' . self::$role);
         self::$clock = new Fixture();
     }

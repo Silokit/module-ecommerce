@@ -100,12 +100,14 @@ final class EscrowStateTest extends TestCase
         EscrowState::restore(Currency::of('ZAR'), 'HELD', $broken, []);
     }
 
-    public function testProposedTransitionsAreNotAvailable(): void
+    public function testUnknownStatesAndInvalidFeesAreRefused(): void
     {
         self::assertSame('VALIDATION_FAILED', self::code(fn () => EscrowState::restore(Currency::of('ZAR'), 'FROZEN_SOLID', ['funded' => 0, 'held' => 0, 'released' => 0,
             'refunded' => 0, 'fee_allocated' => 0, 'reversed' => 0, 'blocked' => 0, 'shortfall' => 0], [])));
         $e = self::held();
-        self::assertSame('VALIDATION_FAILED', self::code(fn () => $e->submitLeg('l1', 'release', 1000, 100)), 'fees wait for F2');
+        self::assertSame('VALIDATION_FAILED', self::code(fn () => $e->submitLeg('l1', 'release', 1000, 1000)), 'a fee is below its gross');
+        self::assertSame('VALIDATION_FAILED', self::code(fn () => $e->submitLeg('l1', 'refund', 1000, 1)), 'refunds carry no fee');
+        self::assertSame('VALIDATION_FAILED', self::code(fn () => $e->submitLeg('l1', 'release', 1000, -1)));
     }
 
     public function testALegIdIsNeverReusedSoNothingIsPaidTwice(): void

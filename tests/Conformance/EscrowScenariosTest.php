@@ -10,8 +10,9 @@ use SiloKit\Contracts\Money\Currency;
 use SiloKit\Ecommerce\Escrow\EscrowState;
 
 /**
- * conformance/vectors/escrow-scenarios.json, step by step. Scenarios that need an undecided proposal
- * (F2 fees, F3 chargebacks) aren't skipped: they must be refused at exactly the step that needs it.
+ * conformance/vectors/escrow-scenarios.json, step by step. F2 (fees) and F3 (chargebacks) were approved
+ * on 3 Dec 2026: fee scenarios run in full. Chargeback steps are reported incomplete, never passed,
+ * until reversals are built.
  */
 final class EscrowScenariosTest extends ContractsTestCase
 {
@@ -23,15 +24,6 @@ final class EscrowScenariosTest extends ContractsTestCase
         }
     }
 
-    /** @param array<string, mixed> $step */
-    private static function awaitsDecision(array $step): ?string
-    {
-        if (str_starts_with($step['op'], 'reversal_')) {
-            return 'F3';
-        }
-
-        return ($step['op'] === 'submit_leg' && (int) ($step['fee'] ?? 0) !== 0) ? 'F2' : null;
-    }
 
     /** @param array<string, mixed> $scenario */
     #[DataProvider('scenarios')]
@@ -41,20 +33,9 @@ final class EscrowScenariosTest extends ContractsTestCase
         $unallocated = 0;
         $last = \count($scenario['steps']) - 1;
         foreach ($scenario['steps'] as $i => $step) {
-            if (($decision = self::awaitsDecision($step)) !== null) {
-                self::assertContains($decision, $scenario['proposals'] ?? [], 'only proposal-tagged scenarios may need an undecided feature');
-                if ($decision === 'F2') {
-                    try {
-                        $escrow->submitLeg($step['leg'], $step['kind'], (int) $step['gross'], (int) $step['fee']);
-                        self::fail('A leg fee was accepted before F2 is decided.');
-                    } catch (SiloKitException $e) {
-                        self::assertSame('VALIDATION_FAILED', $e->errorCode->value);
-                    }
-                } else {
-                    self::assertFalse(method_exists($escrow, 'reversalConfirmed') || method_exists($escrow, 'reversalNotified'), 'chargebacks are not modelled before F3');
-                }
-
-                return; // the rest of this scenario depends on the decision
+            if (str_starts_with($step['op'], 'reversal_') && !method_exists($escrow, 'reversalNotified')) {
+                self::assertContains('F3', $scenario['amendments'] ?? [], 'only F3-tagged scenarios have reversals');
+                self::markTestIncomplete('F3 chargebacks are approved but not built yet.');
             }
             try {
                 $unallocated += self::apply($escrow, $step);
@@ -64,7 +45,6 @@ final class EscrowScenariosTest extends ContractsTestCase
             }
             self::assertSame($i === $last ? ($scenario['final_step_error'] ?? null) : null, $error, "step {$i} ({$step['op']})");
         }
-        self::assertSame([], array_intersect($scenario['proposals'] ?? [], ['F2', 'F3']), 'a scenario tagged F2/F3 must have needed it');
         self::assertSame($scenario['expect']['state'], $escrow->state);
         $amounts = $escrow->amounts();
         foreach ($scenario['expect']['amounts'] as $k => $v) {

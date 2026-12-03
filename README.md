@@ -161,6 +161,21 @@ payouts and releases stay off until all pass, and a run that can't complete coun
 damage the data the way a bad restore could (as the owner, with triggers off) and confirm each kind
 of damage is found on its own.
 
+## Built so far: fees (F2, approved 3 Dec 2026; contracts fee/*)
+
+- **Rules:** a Silo defines versioned fee rules (basis points, fixed, minimum, maximum; seller-paid),
+  which are never edited. Each escrow is pinned to the rule in force when it's created, so a later
+  rule never changes a deal already made.
+- **Charging:** each release leg carries the cumulative fee (`Money\FeeRule` from
+  `module-core-contracts`): the fee on everything released so far minus fees already charged, so
+  split releases never drift. Refunds carry none, and a fee is always below its leg's gross.
+- **Settling:** the seller gets gross minus fee. The fee goes to `fee_payable`, with one entitlement
+  per leg. At COMMIT the database checks an escrow's `fee_allocated` against its legs and
+  entitlements.
+- **Collecting:** `Fees::collect()` moves every outstanding entitlement in a currency into the
+  platform's wallet in that Silo, by one journal. The platform persona is set once. From there money
+  leaves only through the ordinary payout flow.
+
 ## Built so far: paying for gigs through escrow (contracts rules `gig.*`)
 
 `GigEscrows` implements `module-core-contracts`' `Escrow\ConditionalEscrows`, the port `module-gigs`
@@ -187,17 +202,16 @@ evidence used once, Ledger.
 | PT08 unauthorized refunds denied and audited | Met in Core's Gate 2 acceptance test, with Core's real Authorizer and stored Policy |
 | PT21 withdrawal without evidence denied | Met: every missing or contradicted piece of withdrawal evidence is refused, with nothing reserved |
 | PT22 restore and reconciliation before payouts resume | Met: Core's restore keeps money off until `Reconciler` passes, then `resumeMoney()` re-enables it (Core's Gate 2 acceptance test) |
-| PT19 chargebacks preserve history | Blocked on the BDFL decision on F3 |
+| PT19 chargebacks preserve history | F3 approved 3 Dec 2026; being built (the 7 chargeback scenarios report incomplete until then) |
 
 **Gate 2 acceptance** ("a complete simulated transaction passes financial invariants, including
 concurrency, duplicate webhook, partial settlement and recovery tests") passes in `module-core`'s
-`Gate2AcceptancePgTest`. Gate 2 also lists fees, which wait for F2, and chargebacks (PT19) wait
-for F3.
+`Gate2AcceptancePgTest`. Fees (F2) are built; chargebacks (F3, PT19) are next.
 
 ## Not built yet
 
 Refunds of unallocated funds, settlement status, Core's `RecoveryPause` implementation, the Hub side of
-webhook routing (Core), fees and splits (F2), chargebacks (F3), and `module-gigs` itself (Gate 3).
+webhook routing (Core), buyer-paid fees, chargebacks (F3, in progress), and `module-gigs` itself (Gate 3).
 
 ## Develop
 

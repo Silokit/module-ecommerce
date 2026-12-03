@@ -2,6 +2,16 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Fees (F2, approved 3 Dec 2026).** `Fee\Fees`: versioned fee rules, the rule in force pinned to
+  each escrow, cumulative leg fees, settlement to `fee_payable` with entitlements, and collection into
+  the platform wallet. Silo migration 0012 adds rules, entitlements, the platform persona and a COMMIT
+  check that `fee_allocated` matches legs and entitlements.
+  **Migration 0003 was edited in place:** its `fee_allocated = 0` and `fee_minor = 0` checks become
+  `>= 0`. Core's Migrator refuses `DROP CONSTRAINT`, and this module is unreleased with no databases
+  outside tests. Any existing development database that applied 0003 must be recreated; the
+  Migrator stops on the changed checksum rather than continuing.
+- Escrow scenario vectors: fee scenarios run in full; chargeback (F3) scenarios report incomplete
+  until reversals are built. Contracts pinned at `b0855ab`.
 - `Escrow\GigEscrows` implements `ConditionalEscrows` (contracts rules `gig.*`): gig escrows bound to
   their gig and parties, with engine-built evidence. Escrows carry `gig_id` (contracts escrow 0.3.0;
   silo migration 0011 adds the column, the one-purpose check and a trigger keeping `gig_id` fixed).

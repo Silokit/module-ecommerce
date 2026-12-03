@@ -13,13 +13,13 @@ use SiloKit\Contracts\Money\Currency;
 /**
  * The Escrow's states and amounts (spec 6.5; contracts escrow machine, escrow/amounts, escrow/leg),
  * without storage. Every change is checked first and applied only if it is entirely valid, and every
- * state change must be an approved transition of the contracts machine (proposed ones, such as F3
- * chargebacks, are refused). After every change: funded = held + released + refunded (+ fee_allocated
- * + reversed, which stay zero until F2 and F3 are decided), nothing is negative, and money in flight
- * never exceeds what is held.
+ * state change must be an approved transition of the contracts machine. After every change:
+ * funded = held + released + refunded + fee_allocated + reversed, nothing is negative, and money in
+ * flight never exceeds what is held.
  *
- * Decided by the BDFL and therefore enforced here: a leg's fee must be zero until F2 (fee collection)
- * is decided; chargebacks are not modelled until F3 is.
+ * F2 (approved 3 Dec 2026): a release leg's fee is below its gross and, when the leg succeeds, goes to
+ * fee_allocated while gross minus fee is released; refunds carry no fee. F3 chargebacks: see reversal
+ * handling.
  */
 final class EscrowState
 {
@@ -109,8 +109,8 @@ final class EscrowState
             throw ContractViolation::validation('A leg is a release or a refund with an id.');
         }
         self::positive($gross);
-        if ($fee !== 0) {
-            throw ContractViolation::validation('Leg fees await the BDFL decision on F2 (fee collection); use fee 0.');
+        if ($fee < 0 || $fee >= $gross || ($kind === 'refund' && $fee !== 0)) {
+            throw ContractViolation::validation('A leg\'s fee is below its gross, and refunds carry none (F2).');
         }
         $trigger = match ($this->state) {
             'HELD' => $kind === 'release' ? 'release_started' : 'refund_started',

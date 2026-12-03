@@ -2,12 +2,12 @@
 -- The database holds the Escrow to the Ledger and the contract:
 --   * every state change is an approved transition of the contracts escrow machine; terminal
 --     states never change; the version goes up by exactly one per change;
---   * funded = held + released + refunded (fee_allocated, reversed, blocked and shortfall stay zero
---     until the BDFL decides F2 and F3);
+--   * funded = held + released + refunded + fee_allocated + reversed (F2 fees: 0012; reversed,
+--     blocked and shortfall follow F3);
 --   * at COMMIT, the Escrow's amounts must equal its Ledger accounts: held = funding + held +
 --     in-flight accounts, funded = what was credited to its funding account, and money in flight =
 --     the gross of its submitted or unknown legs;
---   * legs follow the contracts leg machine; one leg per idempotency key; fees are zero (F2);
+--   * legs follow the contracts leg machine; one leg per idempotency key; fee rules in 0012 (F2);
 --   * each piece of evidence is recorded once and can never be reused.
 -- Migrations only add.
 
@@ -27,7 +27,7 @@ CREATE TABLE ecommerce_escrows (
     held                  numeric(20) NOT NULL DEFAULT 0 CHECK (held >= 0),
     released              numeric(20) NOT NULL DEFAULT 0 CHECK (released >= 0),
     refunded              numeric(20) NOT NULL DEFAULT 0 CHECK (refunded >= 0),
-    fee_allocated         numeric(20) NOT NULL DEFAULT 0 CHECK (fee_allocated = 0),
+    fee_allocated         numeric(20) NOT NULL DEFAULT 0 CHECK (fee_allocated >= 0),
     reversed              numeric(20) NOT NULL DEFAULT 0 CHECK (reversed = 0),
     blocked               numeric(20) NOT NULL DEFAULT 0 CHECK (blocked = 0),
     shortfall             numeric(20) NOT NULL DEFAULT 0 CHECK (shortfall = 0),
@@ -53,7 +53,7 @@ CREATE TABLE ecommerce_escrow_legs (
     escrow_id            text        NOT NULL,
     kind                 text        NOT NULL CHECK (kind IN ('release', 'refund')),
     gross_minor          numeric(20) NOT NULL CHECK (gross_minor > 0),
-    fee_minor            numeric(20) NOT NULL DEFAULT 0 CHECK (fee_minor = 0),
+    fee_minor            numeric(20) NOT NULL DEFAULT 0 CHECK (fee_minor >= 0),
     currency             text        NOT NULL,
     beneficiary_ref      text        NOT NULL CHECK (beneficiary_ref <> ''),
     policy_decision_id   text        NOT NULL CHECK (policy_decision_id ~ '^dec_[0-9A-HJKMNP-TV-Z]{26}$'),
