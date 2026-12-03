@@ -139,4 +139,51 @@ final class EscrowStateTest extends TestCase
             self::assertFalse($accepted, json_encode($amounts));
         }
     }
+
+    public function testAFailedLegCoveringShortfallEndsInTheStateItsHistoryGives(): void
+    {
+        // Released 3000, a 5000 release in flight, then a 7000 chargeback: 2000 applies, 5000 is shortfall.
+        $e = self::held(10_000);
+        $e->submitLeg('l1', 'release', 3000);
+        $e->legSucceeded('l1');
+        $e->submitLeg('l2', 'release', 5000);
+        self::assertSame(['applied' => 2000, 'shortfall' => 5000, 'escrow_changed' => true], $e->reversalConfirmed('c1', 7000));
+        self::assertSame('RELEASE_PENDING', $e->state);
+        self::assertSame(5000, $e->legFailed('l2'), "the failed leg's funds cover the shortfall");
+        self::assertSame(['RELEASED', '0', '3000', '7000', '0'], [$e->state, $e->amounts()['held'], $e->amounts()['released'], $e->amounts()['reversed'], $e->amounts()['shortfall']]);
+
+        // The same with an earlier refund: REFUND_PENDING -> REFUNDED.
+        $r = self::held(10_000);
+        $r->submitLeg('r1', 'refund', 4000);
+        $r->legSucceeded('r1');
+        $r->submitLeg('r2', 'refund', 6000);
+        $r->reversalConfirmed('c1', 6000);
+        $r->legFailed('r2');
+        self::assertSame('REFUNDED', $r->state);
+
+        // Release and refund before: SETTLED_SPLIT.
+        $s = self::held(10_000);
+        $s->submitLeg('a', 'release', 2000);
+        $s->legSucceeded('a');
+        $s->submitLeg('b', 'refund', 2000);
+        $s->legSucceeded('b');
+        $s->submitLeg('c', 'release', 6000);
+        $s->reversalConfirmed('c1', 6000);
+        $s->legFailed('c');
+        self::assertSame('SETTLED_SPLIT', $s->state);
+    }
+
+    public function testBlocksAreKeptPerCaseAndRestored(): void
+    {
+        $e = self::held(10_000);
+        self::assertSame(6000, $e->reversalNotified('c1', 6000));
+        self::assertSame(4000, $e->reversalNotified('c2', 9000), 'only what is still unblocked');
+        self::assertSame('IDEMPOTENCY_CONFLICT', self::code(fn () => $e->reversalNotified('c1', 1)));
+        self::assertSame('INSUFFICIENT_FUNDS', self::code(fn () => $e->submitLeg('l1', 'release', 1)));
+        $copy = EscrowState::restore(Currency::of('ZAR'), $e->state, $e->amounts(), $e->legs(), $e->blocks());
+        $copy->reversalRejected('c1');
+        self::assertSame('4000', $copy->amounts()['blocked']);
+        $this->expectException(\LogicException::class);
+        EscrowState::restore(Currency::of('ZAR'), $e->state, $e->amounts(), $e->legs(), ['c1' => 6000]);
+    }
 }

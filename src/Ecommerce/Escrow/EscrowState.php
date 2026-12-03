@@ -24,6 +24,11 @@ use SiloKit\Contracts\Money\Currency;
 final class EscrowState
 {
     private const IN_FLIGHT = ['submitted', 'unknown'];
+    private const TERMINAL = ['RELEASED', 'REFUNDED', 'SETTLED_SPLIT', 'CANCELLED', 'EXPIRED', 'REVERSED'];
+    private const REVERSIBLE = ['FUNDED', 'HELD', 'RELEASE_PENDING', 'REFUND_PENDING', 'DISPUTED', 'RESOLUTION_PENDING'];
+
+    /** @var array<string, int> reversal case => amount it blocks (F3) */
+    private array $blocks = [];
 
     public string $state = 'CREATED';
     /** @var array{funded: int, held: int, released: int, refunded: int, fee_allocated: int, reversed: int, blocked: int, shortfall: int} */
@@ -35,8 +40,12 @@ final class EscrowState
     {
     }
 
-    /** @param array<string, mixed> $amounts contracts escrow/amounts @param array<string, array{kind: string, gross: int, fee: int, status: string}> $legs */
-    public static function restore(Currency $currency, string $state, array $amounts, array $legs): self
+    /**
+     * @param array<string, mixed> $amounts contracts escrow/amounts
+     * @param array<string, array{kind: string, gross: int, fee: int, status: string}> $legs
+     * @param array<string, int> $blocks open reversal cases and the amounts they block
+     */
+    public static function restore(Currency $currency, string $state, array $amounts, array $legs, array $blocks = []): self
     {
         $s = new self($currency);
         if (!\in_array($state, Machines::get('escrow')->states, true)) {
@@ -47,6 +56,10 @@ final class EscrowState
             $s->a[$k] = (int) $amounts[$k];
         }
         $s->legs = $legs;
+        $s->blocks = array_map('intval', $blocks);
+        if (array_sum($s->blocks) !== $s->a['blocked']) {
+            throw new \LogicException('Escrow blocked amount does not match its open reversal cases.');
+        }
         $s->assertInvariant();
 
         return $s;
@@ -154,13 +167,98 @@ final class EscrowState
         });
     }
 
-    /** Confirmed failure: the money stays held and the Escrow returns to HELD. */
-    public function legFailed(string $legId): void
+    /**
+     * Confirmed failure: the money stays held, except that it first covers any chargeback shortfall
+     * (F3). Returns the amount that covered shortfall (held -> reversed).
+     */
+    public function legFailed(string $legId): int
     {
         $this->inFlightLeg($legId);
-        $this->move('leg_settled_or_failed', 'HELD', function () use ($legId): void {
+        $before = [$this->state, $this->a, $this->legs];
+        $this->legs[$legId]['status'] = 'failed';
+        $recover = min($this->a['shortfall'], $this->spendable());
+        [$this->state, $this->a, $this->legs] = $before;
+        $held = $this->a['held'] - $recover;
+        [$trigger, $to] = $held === 0 ? ['failed_leg_funds_cover_shortfall', self::terminal($this->a['released'], $this->a['refunded'])] : ['leg_settled_or_failed', 'HELD'];
+        $this->move($trigger, $to, function () use ($legId, $recover): void {
             $this->legs[$legId]['status'] = 'failed';
+            $this->a['shortfall'] -= $recover;
+            $this->a['held'] -= $recover;
+            $this->a['reversed'] += $recover;
         });
+
+        return $recover;
+    }
+
+    /**
+     * A provider reports a chargeback or reversal (F3): it blocks up to the unblocked, unsubmitted held
+     * amount until confirmed or rejected. On a terminal escrow nothing is blocked. Returns the block.
+     */
+    public function reversalNotified(string $case, int $amount): int
+    {
+        self::positive($amount);
+        if (isset($this->blocks[$case])) {
+            throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This reversal case is already open.');
+        }
+        if (\in_array($this->state, self::TERMINAL, true)) {
+            return 0;
+        }
+        $block = max(0, min($amount, $this->spendable()));
+        $this->mutate(function () use ($case, $block): void {
+            $this->blocks[$case] = $block;
+            $this->a['blocked'] += $block;
+        });
+
+        return $block;
+    }
+
+    /** The provider rejected the reversal: its block is released. */
+    public function reversalRejected(string $case): void
+    {
+        $this->unblock($case);
+    }
+
+    /**
+     * The provider confirmed the reversal (F3). The available part (unblocked, unsubmitted held) moves
+     * held -> reversed; the rest is shortfall, owed by the payee. A terminal escrow's amounts are never
+     * rewritten: the whole amount is shortfall, recorded on the case and in journals only.
+     *
+     * @return array{applied: int, shortfall: int, escrow_changed: bool}
+     */
+    public function reversalConfirmed(string $case, int $amount): array
+    {
+        self::positive($amount);
+        if (\in_array($this->state, self::TERMINAL, true)) {
+            $this->unblock($case);
+
+            return ['applied' => 0, 'shortfall' => $amount, 'escrow_changed' => false];
+        }
+        if (!\in_array($this->state, self::REVERSIBLE, true)) {
+            throw new SiloKitException(ErrorCode::InvalidTransition, "Nothing to reverse in {$this->state}.");
+        }
+        $before = [$this->state, $this->a, $this->legs, $this->blocks];
+        try {
+            $this->unblock($case);
+            $applied = max(0, min($amount, $this->spendable()));
+            $held = $this->a['held'] - $applied;
+            $effect = function () use ($applied, $amount): void {
+                $this->a['held'] -= $applied;
+                $this->a['reversed'] += $applied;
+                $this->a['shortfall'] += $amount - $applied;
+            };
+            $held === 0 ? $this->move('reversal_confirmed', self::terminal($this->a['released'], $this->a['refunded']), $effect) : $this->mutate($effect);
+        } catch (\Throwable $e) {
+            [$this->state, $this->a, $this->legs, $this->blocks] = $before;
+            throw $e;
+        }
+
+        return ['applied' => $applied, 'shortfall' => $amount - $applied, 'escrow_changed' => true];
+    }
+
+    /** @return array<string, int> open reversal cases and the amounts they block */
+    public function blocks(): array
+    {
+        return $this->blocks;
     }
 
     /**
@@ -248,6 +346,28 @@ final class EscrowState
         $this->move($trigger, $to);
     }
 
+    private function unblock(string $case): void
+    {
+        $block = $this->blocks[$case] ?? 0;
+        $this->mutate(function () use ($case, $block): void {
+            unset($this->blocks[$case]);
+            $this->a['blocked'] -= $block;
+        });
+    }
+
+    /** Applies $effect without a state change, checks the invariant; on any failure nothing changes. */
+    private function mutate(\Closure $effect): void
+    {
+        $before = [$this->a, $this->legs, $this->blocks];
+        try {
+            $effect();
+            $this->assertInvariant();
+        } catch (\Throwable $e) {
+            [$this->a, $this->legs, $this->blocks] = $before;
+            throw $e;
+        }
+    }
+
     /** Validates the contract transition, applies $effect, checks the invariant; on any failure nothing changes. */
     private function move(string $trigger, string $to, ?\Closure $effect = null): void
     {
@@ -280,7 +400,7 @@ final class EscrowState
             $released > 0 && $refunded > 0 => 'SETTLED_SPLIT',
             $released > 0 => 'RELEASED',
             $refunded > 0 => 'REFUNDED',
-            default => 'REVERSED', // only reachable through F3
+            default => 'REVERSED', // F3: held reached zero through a reversal
         };
     }
 

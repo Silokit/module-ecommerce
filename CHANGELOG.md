@@ -2,6 +2,13 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Chargebacks (F3, approved 3 Dec 2026; PT19).** `EscrowState` reversal notify/confirm/reject, blocks
+  per case, and failed legs covering shortfall; `Escrows::notifyReversal/confirmReversal/rejectReversal`
+  with journals and the seller's `reversal_receivable`; `Escrow\Shortfalls` (collect, never below
+  zero; write-off to loss). Silo migration 0013 adds reversal cases and the blocks check.
+  **Migration 0003 edited in place again** (reversed, blocked, shortfall `= 0` → `>= 0`; the escrow
+  guard allows the F3 transitions only when a reversal changes the amounts). Same reason as for fees.
+  All escrow scenario vectors now run in full. Contracts pinned at `0400f7e`.
 - **Fees (F2, approved 3 Dec 2026).** `Fee\Fees`: versioned fee rules, the rule in force pinned to
   each escrow, cumulative leg fees, settlement to `fee_payable` with entitlements, and collection into
   the platform wallet. Silo migration 0012 adds rules, entitlements, the platform persona and a COMMIT

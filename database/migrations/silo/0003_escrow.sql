@@ -2,8 +2,8 @@
 -- The database holds the Escrow to the Ledger and the contract:
 --   * every state change is an approved transition of the contracts escrow machine; terminal
 --     states never change; the version goes up by exactly one per change;
---   * funded = held + released + refunded + fee_allocated + reversed (F2 fees: 0012; reversed,
---     blocked and shortfall follow F3);
+--   * funded = held + released + refunded + fee_allocated + reversed (F2 fees: 0012; F3 reversals:
+--     0013, and the reversal-only transitions below need reversed or shortfall to change);
 --   * at COMMIT, the Escrow's amounts must equal its Ledger accounts: held = funding + held +
 --     in-flight accounts, funded = what was credited to its funding account, and money in flight =
 --     the gross of its submitted or unknown legs;
@@ -28,9 +28,9 @@ CREATE TABLE ecommerce_escrows (
     released              numeric(20) NOT NULL DEFAULT 0 CHECK (released >= 0),
     refunded              numeric(20) NOT NULL DEFAULT 0 CHECK (refunded >= 0),
     fee_allocated         numeric(20) NOT NULL DEFAULT 0 CHECK (fee_allocated >= 0),
-    reversed              numeric(20) NOT NULL DEFAULT 0 CHECK (reversed = 0),
-    blocked               numeric(20) NOT NULL DEFAULT 0 CHECK (blocked = 0),
-    shortfall             numeric(20) NOT NULL DEFAULT 0 CHECK (shortfall = 0),
+    reversed              numeric(20) NOT NULL DEFAULT 0 CHECK (reversed >= 0),
+    blocked               numeric(20) NOT NULL DEFAULT 0 CHECK (blocked >= 0),
+    shortfall             numeric(20) NOT NULL DEFAULT 0 CHECK (shortfall >= 0),
     version               integer     NOT NULL DEFAULT 1 CHECK (version >= 1),
     funding_account_id    text        NOT NULL UNIQUE,
     held_account_id       text        NOT NULL UNIQUE,
@@ -121,7 +121,13 @@ BEGIN
         ('HELD', 'REFUND_PENDING'), ('HELD', 'DISPUTED'), ('RELEASE_PENDING', 'DISPUTED'), ('REFUND_PENDING', 'DISPUTED'),
         ('DISPUTED', 'RESOLUTION_PENDING'), ('RESOLUTION_PENDING', 'RELEASE_PENDING'), ('RESOLUTION_PENDING', 'REFUND_PENDING'),
         ('RELEASE_PENDING', 'HELD'), ('REFUND_PENDING', 'HELD'), ('RELEASE_PENDING', 'RELEASED'), ('REFUND_PENDING', 'REFUNDED'),
-        ('RELEASE_PENDING', 'SETTLED_SPLIT'), ('REFUND_PENDING', 'SETTLED_SPLIT'), ('DISPUTED', 'HELD'), ('RESOLUTION_PENDING', 'HELD')) THEN
+        ('RELEASE_PENDING', 'SETTLED_SPLIT'), ('REFUND_PENDING', 'SETTLED_SPLIT'), ('DISPUTED', 'HELD'), ('RESOLUTION_PENDING', 'HELD'))
+       AND NOT ((NEW.reversed > OLD.reversed OR NEW.shortfall <> OLD.shortfall) AND (OLD.state, NEW.state) IN (
+        -- F3 (approved 3 Dec 2026): only when a reversal is applied or a failed leg covers shortfall.
+        ('FUNDED', 'REVERSED'), ('HELD', 'REVERSED'), ('DISPUTED', 'REVERSED'), ('RESOLUTION_PENDING', 'REVERSED'),
+        ('HELD', 'RELEASED'), ('DISPUTED', 'RELEASED'), ('RESOLUTION_PENDING', 'RELEASED'), ('HELD', 'REFUNDED'), ('DISPUTED', 'REFUNDED'),
+        ('RESOLUTION_PENDING', 'REFUNDED'), ('HELD', 'SETTLED_SPLIT'), ('DISPUTED', 'SETTLED_SPLIT'), ('RESOLUTION_PENDING', 'SETTLED_SPLIT'),
+        ('RELEASE_PENDING', 'REVERSED'), ('REFUND_PENDING', 'REVERSED'), ('RELEASE_PENDING', 'REFUNDED'), ('REFUND_PENDING', 'RELEASED'))) THEN
         RAISE EXCEPTION 'escrow % -> % is not an approved contract transition', OLD.state, NEW.state USING ERRCODE = 'check_violation';
     END IF;
     NEW.updated_at := now();

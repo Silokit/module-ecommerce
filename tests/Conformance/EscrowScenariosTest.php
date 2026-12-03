@@ -11,8 +11,7 @@ use SiloKit\Ecommerce\Escrow\EscrowState;
 
 /**
  * conformance/vectors/escrow-scenarios.json, step by step. F2 (fees) and F3 (chargebacks) were approved
- * on 3 Dec 2026: fee scenarios run in full. Chargeback steps are reported incomplete, never passed,
- * until reversals are built.
+ * on 3 Dec 2026: fee and chargeback scenarios run in full.
  */
 final class EscrowScenariosTest extends ContractsTestCase
 {
@@ -33,9 +32,8 @@ final class EscrowScenariosTest extends ContractsTestCase
         $unallocated = 0;
         $last = \count($scenario['steps']) - 1;
         foreach ($scenario['steps'] as $i => $step) {
-            if (str_starts_with($step['op'], 'reversal_') && !method_exists($escrow, 'reversalNotified')) {
+            if (str_starts_with($step['op'], 'reversal_')) {
                 self::assertContains('F3', $scenario['amendments'] ?? [], 'only F3-tagged scenarios have reversals');
-                self::markTestIncomplete('F3 chargebacks are approved but not built yet.');
             }
             try {
                 $unallocated += self::apply($escrow, $step);
@@ -70,6 +68,9 @@ final class EscrowScenariosTest extends ContractsTestCase
             case 'dispute': $e->dispute((bool) ($step['non_submission_confirmed'] ?? false)); break;
             case 'start_resolution': $e->startResolution(); break;
             case 'withdraw_dispute': $e->withdrawDispute(); break;
+            case 'reversal_notified': $e->reversalNotified($step['case'], (int) $step['amount']); break;
+            case 'reversal_rejected': $e->reversalRejected($step['case']); break;
+            case 'reversal_confirmed': $e->reversalConfirmed($step['case'], (int) $step['amount']); break;
             default: self::fail("Unknown op {$step['op']}");
         }
 

@@ -176,6 +176,23 @@ of damage is found on its own.
   platform's wallet in that Silo, by one journal. The platform persona is set once. From there money
   leaves only through the ordinary payout flow.
 
+## Built so far: chargebacks (F3, approved 3 Dec 2026; contracts escrow/provider-reversal)
+
+- **Notified:** a chargeback blocks up to the escrow's unblocked, unsubmitted held money, so nothing
+  can be released out from under it. The same provider reference is one case.
+- **Confirmed:** what's available leaves held (back to the cardholder, out of custody). The rest is
+  shortfall, a `reversal_receivable` owned by the seller (the escrow's payee).
+- **Rejected:** the block is lifted and nothing moves.
+- **After a sale has finished,** the escrow is never rewritten: the case and its journals record it.
+- **A failed in-flight leg's** returned money pays the shortfall first, and the escrow then ends in
+  the state its history gives.
+- **`Shortfalls`:** `collect()` takes what the seller's available balance covers, never making it
+  negative (a frozen wallet shows nothing available). `writeOff()` moves the rest to the platform's
+  `loss` account, authorized and audited with a reason. Silo migration 0013 holds cases and checks at
+  COMMIT that an escrow's blocked amount is its open cases' blocks.
+- **`chargeback.unfundable`:** legs here are approved and submitted in one transaction, so a reversal
+  can never strand an approved, unsubmitted leg. It only takes money that isn't blocked or in flight.
+
 ## Built so far: paying for gigs through escrow (contracts rules `gig.*`)
 
 `GigEscrows` implements `module-core-contracts`' `Escrow\ConditionalEscrows`, the port `module-gigs`
@@ -202,16 +219,16 @@ evidence used once, Ledger.
 | PT08 unauthorized refunds denied and audited | Met in Core's Gate 2 acceptance test, with Core's real Authorizer and stored Policy |
 | PT21 withdrawal without evidence denied | Met: every missing or contradicted piece of withdrawal evidence is refused, with nothing reserved |
 | PT22 restore and reconciliation before payouts resume | Met: Core's restore keeps money off until `Reconciler` passes, then `resumeMoney()` re-enables it (Core's Gate 2 acceptance test) |
-| PT19 chargebacks preserve history | F3 approved 3 Dec 2026; being built (the 7 chargeback scenarios report incomplete until then) |
+| PT19 chargebacks preserve history | Met: `ChargebacksPgTest` and Core's Gate 2 acceptance test (a chargeback after completion leaves the sale untouched; the seller repays it) |
 
 **Gate 2 acceptance** ("a complete simulated transaction passes financial invariants, including
 concurrency, duplicate webhook, partial settlement and recovery tests") passes in `module-core`'s
-`Gate2AcceptancePgTest`. Fees (F2) are built; chargebacks (F3, PT19) are next.
+`Gate2AcceptancePgTest`, now with fees (F2) and a chargeback (F3) under stored Policy. Every Gate 2 proof test is met.
 
 ## Not built yet
 
 Refunds of unallocated funds, settlement status, Core's `RecoveryPause` implementation, the Hub side of
-webhook routing (Core), buyer-paid fees, chargebacks (F3, in progress), and `module-gigs` itself (Gate 3).
+webhook routing (Core), buyer-paid fees, provider chargeback webhooks (cases are recorded through `Escrows::notifyReversal()` today), and `module-gigs` itself (Gate 3).
 
 ## Develop
 

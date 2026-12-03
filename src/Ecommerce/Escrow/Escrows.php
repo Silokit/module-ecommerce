@@ -207,8 +207,13 @@ final class Escrows
                 $tx->audit()->record($actor, 'LEG_OUTCOME', 'escrow_leg', $leg['escrow_leg_id'], AuditResult::Success, 'unknown');
                 break;
             case 'failed':
-                $engine->legFailed($leg['escrow_leg_id']);
+                $recovered = $engine->legFailed($leg['escrow_leg_id']);
                 $this->post($tx, $actor, 'escrow_leg_return', $leg['escrow_leg_id'], "Leg {$leg['escrow_leg_id']} failed", $row['in_flight_account_id'], $row['held_account_id'], $gross);
+                if ($recovered > 0) {
+                    // F3: the returned funds first pay down the payee's chargeback shortfall.
+                    $this->post($tx, $actor, 'reversal_recovery', $leg['escrow_leg_id'], "Failed leg {$leg['escrow_leg_id']} covers shortfall", $row['held_account_id'],
+                        $this->receivable($tx, $actor, $row), Money::of($recovered, $row['currency']));
+                }
                 $this->setLeg($tx, $leg['escrow_leg_id'], 'failed', $providerReference, 'failed');
                 $this->save($tx, $actor, $row, $engine, 'LEG_FAILED', [], ['escrow_leg_id' => $leg['escrow_leg_id']]);
                 break;
@@ -220,6 +225,144 @@ final class Escrows
         }
 
         return $this->legRecord($tx, $legId);
+    }
+
+    /**
+     * A provider reports a chargeback or reversal on an escrow's collection (F3; contracts
+     * escrow/provider-reversal). It blocks up to the unblocked, unsubmitted held amount until the
+     * provider confirms or rejects it. The same provider reference is recorded once per escrow.
+     *
+     * @return array<string, mixed> contracts escrow/provider-reversal
+     */
+    public function notifyReversal(WorkTransaction $tx, SiloContext $actor, Id $escrowId, string $type, Money $amount, string $providerReference, string $originalEventRef): array
+    {
+        if (!\in_array($type, ['chargeback', 'provider_reversal'], true) || trim($providerReference) === '' || trim($originalEventRef) === '' || $amount->isZero()) {
+            throw ContractViolation::validation('A reversal is a chargeback or provider_reversal with a positive amount and provider references.');
+        }
+        [$row, $engine] = $this->load($tx, $escrowId);
+        if ($amount->currency->code !== $row['currency']) {
+            throw ContractViolation::validation('A reversal is in the escrow\'s currency.');
+        }
+        $q = $tx->connection()->prepare('SELECT case_id FROM ecommerce_provider_reversals WHERE escrow_id = :e AND provider_reference = :r');
+        $q->execute(['e' => $row['escrow_id'], 'r' => $providerReference]);
+        if (($existing = $q->fetchColumn()) !== false) {
+            return $this->reversal($tx, Id::of(IdType::Case_, (string) $existing)); // the provider told us again
+        }
+        $this->authorization->authorize(new PolicyRequest($actor, 'RECORD_REVERSAL', 'escrow', $row['escrow_id'], ['type' => $type]), sensitive: true);
+        $caseId = Id::generate(IdType::Case_)->value;
+        $blocked = $engine->reversalNotified($caseId, $amount->minor);
+        $tx->connection()->prepare('INSERT INTO ecommerce_provider_reversals (case_id, escrow_id, type, amount_minor, currency, blocked_minor, provider_reference, original_event_ref)
+            VALUES (:id, :e, :t, :m, :c, :b, :r, :o)')->execute(['id' => $caseId, 'e' => $row['escrow_id'], 't' => $type, 'm' => (string) $amount->minor,
+            'c' => $amount->currency->code, 'b' => (string) $blocked, 'r' => $providerReference, 'o' => $originalEventRef]);
+        if ($blocked > 0) {
+            $this->save($tx, $actor, $row, $engine, 'REVERSAL_NOTIFIED', [], ['case_id' => $caseId, 'blocked' => (string) $blocked]);
+        } else {
+            $tx->audit()->record($actor, 'REVERSAL_NOTIFIED', 'escrow', $row['escrow_id'], AuditResult::Success, null, null, ['case_id' => $caseId, 'blocked' => '0']);
+        }
+        $case = $this->reversal($tx, Id::of(IdType::Case_, $caseId));
+        $this->event($tx, $actor, 'ProviderReversalRecorded', $this->escrow($tx, $escrowId), ['case_id' => $caseId, 'escrow_id' => $row['escrow_id'],
+            'status' => 'notified', 'amount' => $amount->toContract(), 'shortfall' => Money::zero($amount->currency)->toContract()]);
+
+        return $case;
+    }
+
+    /**
+     * The provider confirmed the reversal: the available part leaves held, the rest is shortfall the
+     * payee owes (rule chargeback.shortfall). A finished escrow keeps its amounts; the whole amount is
+     * shortfall, recorded on the case and in journals only. Money returned to the cardholder leaves
+     * custody.
+     *
+     * @return array<string, mixed> contracts escrow/provider-reversal
+     */
+    public function confirmReversal(WorkTransaction $tx, SiloContext $actor, Id $caseId): array
+    {
+        $case = $this->caseRow($tx, $caseId, true);
+        if ($case['status'] !== 'notified') {
+            return $case['status'] === 'confirmed' ? $this->reversal($tx, $caseId) // already confirmed: the same result
+                : throw new SiloKitException(ErrorCode::InvalidTransition, 'A rejected reversal is not confirmed.');
+        }
+        $escrowId = Id::of(IdType::Escrow, $case['escrow_id']);
+        [$row, $engine] = $this->load($tx, $escrowId);
+        $this->authorization->authorize(new PolicyRequest($actor, 'RECORD_REVERSAL', 'escrow', $row['escrow_id'], ['case_id' => $case['case_id']]), sensitive: true);
+        $amount = Money::of((int) $case['amount_minor'], $case['currency']);
+        $result = $engine->reversalConfirmed($case['case_id'], $amount->minor);
+        $custody = $this->ledger->ensureAccount($tx, $actor, 'custody:' . strtolower($row['currency']), 'asset', 'custody', $amount->currency)['account_id'];
+        $journals = [];
+        if ($result['applied'] > 0) {
+            $journals[] = $this->post($tx, $actor, 'reversal_applied', $case['case_id'], "Reversal {$case['case_id']} from held", $row['held_account_id'], $custody,
+                Money::of($result['applied'], $row['currency']))['journal_id'];
+        }
+        if ($result['shortfall'] > 0) {
+            $journals[] = $this->post($tx, $actor, 'reversal_shortfall', $case['case_id'], "Reversal {$case['case_id']} shortfall owed by the payee",
+                $this->receivable($tx, $actor, $row), $custody, Money::of($result['shortfall'], $row['currency']))['journal_id'];
+        }
+        $tx->connection()->prepare("UPDATE ecommerce_provider_reversals SET status = 'confirmed', blocked_minor = 0, applied_minor = :a, shortfall_minor = :s,
+            journal_ids = :j::jsonb WHERE case_id = :id")->execute(['a' => (string) $result['applied'], 's' => (string) $result['shortfall'],
+            'j' => json_encode($journals, JSON_THROW_ON_ERROR), 'id' => $case['case_id']]);
+        $after = ['case_id' => $case['case_id'], 'applied' => (string) $result['applied'], 'shortfall' => (string) $result['shortfall'], 'journal_ids' => $journals];
+        if ($result['escrow_changed'] || (int) $case['blocked_minor'] > 0) {
+            $this->save($tx, $actor, $row, $engine, 'REVERSAL_CONFIRMED', [], $after);
+        } else {
+            $tx->audit()->record($actor, 'REVERSAL_CONFIRMED', 'escrow', $row['escrow_id'], AuditResult::Success, 'after a terminal state: linked case and journals only', null, $after);
+        }
+        $this->event($tx, $actor, 'ProviderReversalRecorded', $this->escrow($tx, $escrowId), ['case_id' => $case['case_id'], 'escrow_id' => $row['escrow_id'],
+            'status' => 'confirmed', 'amount' => $amount->toContract(), 'shortfall' => Money::of($result['shortfall'], $row['currency'])->toContract()]);
+
+        return $this->reversal($tx, $caseId);
+    }
+
+    /** The provider rejected the reversal: nothing moves, the block is released. @return array<string, mixed> */
+    public function rejectReversal(WorkTransaction $tx, SiloContext $actor, Id $caseId): array
+    {
+        $case = $this->caseRow($tx, $caseId, true);
+        if ($case['status'] !== 'notified') {
+            return $case['status'] === 'rejected' ? $this->reversal($tx, $caseId)
+                : throw new SiloKitException(ErrorCode::InvalidTransition, 'A confirmed reversal is not rejected.');
+        }
+        [$row, $engine] = $this->load($tx, Id::of(IdType::Escrow, $case['escrow_id']));
+        $this->authorization->authorize(new PolicyRequest($actor, 'RECORD_REVERSAL', 'escrow', $row['escrow_id'], ['case_id' => $case['case_id']]), sensitive: true);
+        $engine->reversalRejected($case['case_id']);
+        $tx->connection()->prepare("UPDATE ecommerce_provider_reversals SET status = 'rejected', blocked_minor = 0 WHERE case_id = :id")->execute(['id' => $case['case_id']]);
+        if ((int) $case['blocked_minor'] > 0) {
+            $this->save($tx, $actor, $row, $engine, 'REVERSAL_REJECTED', [], ['case_id' => $case['case_id']]);
+        } else {
+            $tx->audit()->record($actor, 'REVERSAL_REJECTED', 'escrow', $row['escrow_id'], AuditResult::Success, null, null, ['case_id' => $case['case_id']]);
+        }
+        $this->event($tx, $actor, 'ProviderReversalRecorded', $this->escrow($tx, Id::of(IdType::Escrow, $case['escrow_id'])), ['case_id' => $case['case_id'],
+            'escrow_id' => $case['escrow_id'], 'status' => 'rejected', 'amount' => ['amount' => $case['amount_minor'], 'currency' => $case['currency']],
+            'shortfall' => Money::zero($case['currency'])->toContract()]);
+
+        return $this->reversal($tx, $caseId);
+    }
+
+    /** @return array<string, mixed> contracts escrow/provider-reversal */
+    public function reversal(WorkTransaction $tx, Id $caseId): array
+    {
+        $c = $this->caseRow($tx, $caseId, false);
+
+        return ['case_id' => $c['case_id'], 'escrow_id' => $c['escrow_id'], 'type' => $c['type'], 'status' => $c['status'],
+            'amount' => ['amount' => $c['amount_minor'], 'currency' => $c['currency']],
+            'applied_to_held' => ['amount' => $c['applied_minor'], 'currency' => $c['currency']],
+            'shortfall' => ['amount' => $c['shortfall_minor'], 'currency' => $c['currency']],
+            'provider_reference' => $c['provider_reference'], 'original_event_ref' => $c['original_event_ref'],
+            'journal_ids' => json_decode((string) $c['journal_ids'], true, 4, JSON_THROW_ON_ERROR), 'recorded_at' => self::ts($c['recorded_at'])];
+    }
+
+    /** @return array<string, mixed> */
+    private function caseRow(WorkTransaction $tx, Id $caseId, bool $lock): array
+    {
+        $q = $tx->connection()->prepare('SELECT *, amount_minor::text AS amount_minor, blocked_minor::text AS blocked_minor, applied_minor::text AS applied_minor,
+            shortfall_minor::text AS shortfall_minor FROM ecommerce_provider_reversals WHERE case_id = :id' . ($lock ? ' FOR UPDATE' : ''));
+        $q->execute(['id' => $caseId->value]);
+        $row = $q->fetch(\PDO::FETCH_ASSOC);
+
+        return $row === false ? throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown reversal case.') : $row;
+    }
+
+    /** The escrow payee's reversal receivable: what they owe for chargeback shortfall (rule chargeback.shortfall). @param array<string, mixed> $row */
+    private function receivable(WorkTransaction $tx, SiloContext $actor, array $row): string
+    {
+        return Shortfalls::receivableAccount($this->ledger, $tx, $actor, Id::of(IdType::Persona, $row['payee_persona_id']), Currency::of($row['currency']));
     }
 
     /**
@@ -579,7 +722,8 @@ final class Escrows
     private function row(WorkTransaction $tx, Id $escrowId, bool $lock): ?array
     {
         $q = $tx->connection()->prepare('SELECT *, expected_minor::text AS expected_minor, funded::text AS funded, held::text AS held,
-            released::text AS released, refunded::text AS refunded, fee_allocated::text AS fee_allocated FROM ecommerce_escrows WHERE escrow_id = :id' . ($lock ? ' FOR UPDATE' : ''));
+            released::text AS released, refunded::text AS refunded, fee_allocated::text AS fee_allocated,
+            reversed::text AS reversed, blocked::text AS blocked, shortfall::text AS shortfall FROM ecommerce_escrows WHERE escrow_id = :id' . ($lock ? ' FOR UPDATE' : ''));
         $q->execute(['id' => $escrowId->value]);
         $row = $q->fetch(\PDO::FETCH_ASSOC);
 
@@ -597,8 +741,12 @@ final class Escrows
             $legs[$l['escrow_leg_id']] = ['kind' => $l['kind'], 'gross' => (int) $l['gross'], 'fee' => (int) $l['fee'], 'status' => $l['status']];
         }
 
+        $b = $tx->connection()->prepare("SELECT case_id, blocked_minor::text FROM ecommerce_provider_reversals WHERE escrow_id = :e AND status = 'notified'");
+        $b->execute(['e' => $row['escrow_id']]);
+
         return EscrowState::restore(Currency::of($row['currency']), $row['state'], ['funded' => $row['funded'], 'held' => $row['held'],
-            'released' => $row['released'], 'refunded' => $row['refunded'], 'fee_allocated' => $row['fee_allocated'], 'reversed' => '0', 'blocked' => '0', 'shortfall' => '0'], $legs);
+            'released' => $row['released'], 'refunded' => $row['refunded'], 'fee_allocated' => $row['fee_allocated'], 'reversed' => $row['reversed'],
+            'blocked' => $row['blocked'], 'shortfall' => $row['shortfall']], $legs, array_map('intval', $b->fetchAll(\PDO::FETCH_KEY_PAIR)));
     }
 
     /**
@@ -609,8 +757,9 @@ final class Escrows
     {
         $a = $engine->amounts();
         $q = $tx->connection()->prepare('UPDATE ecommerce_escrows SET state = :s, funded = :f, held = :h, released = :rl, refunded = :rf, fee_allocated = :fa,
-                version = version + 1, payment_intent_id = COALESCE(:pin, payment_intent_id) WHERE escrow_id = :id AND version = :v');
+                reversed = :rv, blocked = :bl, shortfall = :sf, version = version + 1, payment_intent_id = COALESCE(:pin, payment_intent_id) WHERE escrow_id = :id AND version = :v');
         $q->execute(['s' => $engine->state, 'f' => $a['funded'], 'h' => $a['held'], 'rl' => $a['released'], 'rf' => $a['refunded'], 'fa' => $a['fee_allocated'],
+            'rv' => $a['reversed'], 'bl' => $a['blocked'], 'sf' => $a['shortfall'],
             'pin' => $extra['payment_intent_id'] ?? null, 'id' => $row['escrow_id'], 'v' => $row['version']]);
         if ($q->rowCount() !== 1) {
             throw new SiloKitException(ErrorCode::ConcurrencyConflict, 'The escrow changed concurrently; retry.');
