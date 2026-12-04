@@ -29,7 +29,7 @@ abstract class ContractsTestCase extends TestCase
         $manifest = Yaml::parseFile($dir . '/compatibility/manifest.yaml');
         self::assertSame($lock['version'], $manifest['contracts_version'], 'Contracts version differs from contracts.lock.json.');
         if (is_dir($dir . '/.git')) {
-            $head = trim((string) shell_exec('git -C ' . escapeshellarg($dir) . ' rev-parse HEAD 2>/dev/null'));
+            $head = trim((string) shell_exec('git -C ' . escapeshellarg($dir) . ' rev-parse HEAD 2>' . (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null')));
             self::assertSame($lock['commit'], $head, 'Contracts checkout is not the pinned commit.');
         }
 
