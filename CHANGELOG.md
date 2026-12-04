@@ -2,6 +2,14 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Paystack adapter, test mode (adoption track T2.1; written, not yet built):** `Payment\Paystack\PaystackAdapter`
+  with the money-out half of the approved port (`MoneyOutAdapter`, `ProviderOutcome`, `MoneyOutStatus`,
+  `DestinationCheck`, `PayoutDestination`, `MoneyOutEvent`), `RedirectCheckout` + `CheckoutSession`, and
+  `Payment\Http\Transport` + `CurlTransport`. `ProviderStatus` gains an optional `providerFee`.
+  Unit-tested against recorded Paystack-shaped answers; the "to confirm" points of contracts
+  `docs/providers/paystack.md` are not yet checked in Paystack's test mode, and the engine does not
+  call the money-out half yet.
+- Tests: the pinned-commit check also works on Windows.
 - `PaymentIntents::createForOrder()`: contracts `payment/create-intent-request` (`order_id`, provider,
   account). Only the order's buyer, only while it awaits payment; the escrow and amount come from the order.
 - `EcommerceModule`: the provider Core boots from silokit.yaml (D36). An application gets the financial

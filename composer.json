@@ -33,6 +33,9 @@
         "silokit/module-core": "^0.1@dev",
         "symfony/yaml": "^7.1"
     },
+    "suggest": {
+        "ext-curl": "Payment\\Http\\CurlTransport (provider APIs over HTTPS)"
+    },
     "autoload": {
         "psr-4": {
             "SiloKit\\Ecommerce\\": "src/Ecommerce/"

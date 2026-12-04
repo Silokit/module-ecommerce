@@ -120,6 +120,32 @@ refused (`REAL_MONEY_BLOCKED`) and the database has no live mode (spec 19). `Tes
 only adapter: HMAC-signed webhooks, a 5-minute replay window, no network, and an in-memory "API"
 for tests. Raw webhook bodies aren't stored, only their digest.
 
+## Written, test mode only: the Paystack adapter (adoption track T2.1, D38; design approved D42)
+
+`Payment\Paystack\PaystackAdapter` follows contracts `docs/providers/paystack.md` and the approved
+port (`docs/providers/adapter-port.md`): South Africa, ZAR, cards; refunds; bank-account checks and
+transfers. Its declaration is the contract fixture, byte for byte. It is **not called built**: it has
+been unit-tested only against recorded answers shaped like Paystack's public documentation, and every
+point paystack.md marks "to confirm" still has to be checked in Paystack's test mode. Not yet wired:
+the engine calls only the collection half today (refunds, payouts and money-out notifications through
+the adapter are still to come).
+
+- A key that is not a test key (`sk_test_`) is refused with `REAL_MONEY_BLOCKED` before any call.
+- Signatures: HMAC-SHA512 over the raw bytes (`x-paystack-signature`), constant-time. Paystack signs
+  no timestamp, so replays are stopped by event-id deduplication; event ids are derived per paystack.md.
+- Checkout (`RedirectCheckout`) sends the intent id as Paystack's reference and our provider account in
+  metadata (Paystack's notifications carry no account); the application supplies the payer's email and
+  return page. No answer is `PROVIDER_OUTCOME_UNKNOWN`: read the collection before trying again.
+- Status reads map Paystack's statuses and report its fee (`data.fees`, rule provider-fee.reported);
+  anything unclear (no answer, a key problem, not found, a mismatched reference) is `unknown`.
+  `reversed` is never collected.
+- Money out (`MoneyOutAdapter`): a refund is never sent twice (Paystack has no refund idempotency); only
+  a definite 4xx answer is `refused`. Destinations are checked with `/bank/validate`, then kept only as
+  a recipient code and a masked number (`PayoutDestination` won't serialize). Payouts carry our payout
+  id, lowercased, as Paystack's reference.
+- HTTP goes through `Payment\Http\Transport` (`CurlTransport`: HTTPS only, certificates verified, no
+  redirects); provider error text never reaches exceptions.
+
 ## Built so far: orders (contracts order/*, order machine)
 
 `Order\Orders`: products, then orders whose prices and totals come from the catalogue, never the

@@ -21,6 +21,8 @@ final class ProviderStatus
         public readonly ?Money $amount,
         public readonly ?string $collectedAt,
         public readonly bool $intoApprovedCustody,
+        /** The fee the provider took, where its API reports one (rule provider-fee.reported); never estimated. */
+        public readonly ?Money $providerFee = null,
     ) {
         if (!\in_array($status, self::STATUSES, true)) {
             throw new \InvalidArgumentException("Unknown provider status '{$status}'.");
