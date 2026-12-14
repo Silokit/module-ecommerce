@@ -256,7 +256,7 @@ agent model). Only the application's **operator** service principal drives it.
   releases by API; otherwise `settling`. `release` is recorded before the provider is called, and an
   unknown outcome stays `releasing` and is never sent again. `refreshShares` reads the provider and
   applies what it says (settled, or a release that never happened).
-- **Refunds** (`refund`, `refreshRefund`). Each refund has an allocation and never exceeds what was paid. A
+- **Refunds** (`refund`, `refreshRefund`, `refunds`). Each refund has an allocation and never exceeds what was paid. A
   held part is reversed at the provider. A settled part is paid from the platform's balance (Dr
   `payee_receivable`, Cr `custody`) and opens a `refund_after_settlement` receivable on the payee.
 - **Receivables** (`openReceivable`, `receivables`, `writeOff`). They are idempotent and journaled. They

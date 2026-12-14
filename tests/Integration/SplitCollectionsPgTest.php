@@ -123,6 +123,7 @@ final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
         [$after] = $this->shares($intent);
         self::assertSame(['reversed', '6440'], [$after['status'], $after['reversed_amount']['amount']]);
         self::assertSame(['custody' => '0', 'agent_clearing' => '0', 'revenue' => '0', 'share' => '0'], $this->books($vendor));
+        self::assertSame([$refund], self::in($this->op, fn (WorkTransaction $tx) => $this->splits->refunds($tx, $id)));
 
         self::assertSame('VALIDATION_FAILED', self::code(fn () => $this->splits->refund($this->op, $id, Money::of(1, 'ZAR'), 'other', Money::of(1, 'ZAR'), [], self::key('refund-2'))),
             'never more than was paid');

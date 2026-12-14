@@ -514,6 +514,15 @@ final class SplitCollections implements SplitCollectionsPort
         return $this->work->run($operator, fn (WorkTransaction $tx): array => $this->refundDoc($this->refundRow($tx, $refundId, false)));
     }
 
+    /** An intent's split refunds, oldest first. @return list<array<string, mixed>> contracts payment/refund */
+    public function refunds(WorkTransaction $tx, Id $paymentIntentId): array
+    {
+        $q = $tx->connection()->prepare('SELECT *, amount_minor::text AS amount_minor FROM ecommerce_split_refunds WHERE payment_intent_id = :i ORDER BY created_at, refund_id');
+        $q->execute(['i' => $paymentIntentId->value]);
+
+        return array_map(fn (array $r): array => $this->refundDoc($r), $q->fetchAll(\PDO::FETCH_ASSOC));
+    }
+
     /** Reads a refund that has no outcome yet from the provider and applies it. @return array<string, mixed> contracts payment/refund */
     public function refreshRefund(SiloContext $actor, Id $refundId): array
     {
