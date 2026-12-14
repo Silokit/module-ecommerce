@@ -107,7 +107,8 @@ final class Payouts
         $this->wallets->reserve($tx, $actor, $walletId, $amount, $operation); // the authoritative balance check, under a row lock (6.9)
         $this->move($tx, $actor, $payoutId, 'requested', 'reserved', ['operation_id' => $operation->value]);
         $payout = $this->payout($tx, Id::of(IdType::Payout, $payoutId));
-        $this->event($tx, $actor, 'PayoutRequested', $payoutId, ['payout_id' => $payoutId, 'wallet_id' => $wallet['wallet_id'], 'amount' => $amount->toContract()]);
+        $this->event($tx, $actor, 'PayoutRequested', $payoutId, ['payout_id' => $payoutId, 'source' => 'wallet', 'wallet_id' => $wallet['wallet_id'],
+            'payee_account_id' => null, 'basis' => null, 'amount' => $amount->toContract(), 'netted' => null], 2);
 
         return $payout;
     }
@@ -146,11 +147,13 @@ final class Payouts
                 $consumed = $this->wallets->consume($tx, $actor, $operation, Id::of(IdType::Account, $clearing));
                 $journal = $this->settledJournal($tx, $operation->value);
                 $this->move($tx, $actor, $p['payout_id'], $p['status'], 'succeeded', ['provider_reference' => $providerReference]);
-                $this->event($tx, $actor, 'PayoutCompleted', $p['payout_id'], ['payout_id' => $p['payout_id'], 'amount' => $consumed['amount'], 'journal_id' => $journal]);
+                $this->event($tx, $actor, 'PayoutCompleted', $p['payout_id'], ['payout_id' => $p['payout_id'], 'amount' => $consumed['amount'], 'journal_id' => $journal, 'source' => 'wallet']);
                 break;
             case 'failed':
                 $this->wallets->release($tx, $actor, $operation);
                 $this->move($tx, $actor, $p['payout_id'], $p['status'], 'failed', ['provider_reference' => $providerReference]);
+                $this->event($tx, $actor, 'PayoutFailed', $p['payout_id'], ['payout_id' => $p['payout_id'], 'source' => 'wallet', 'payee_account_id' => null,
+                    'basis' => null, 'amount' => ['amount' => $p['amount_minor'], 'currency' => $p['currency']], 'reason' => 'provider_failed']);
                 break;
             case 'unknown':
                 if ($p['status'] !== 'submitted') {
@@ -185,9 +188,9 @@ final class Payouts
     {
         $p = $this->row($tx, $payoutId, false);
 
-        return ['payout_id' => $p['payout_id'], 'silo_id' => $p['silo_id'], 'wallet_id' => $p['wallet_id'],
-            'amount' => ['amount' => $p['amount_minor'], 'currency' => $p['currency']], 'destination_ref' => $p['destination_ref'],
-            'status' => $p['status'], 'mode' => $p['mode']];
+        return ['payout_id' => $p['payout_id'], 'silo_id' => $p['silo_id'], 'source' => 'wallet', 'wallet_id' => $p['wallet_id'],
+            'payee_account_id' => null, 'basis' => null, 'amount' => ['amount' => $p['amount_minor'], 'currency' => $p['currency']], 'netted' => null,
+            'destination_ref' => $p['destination_ref'], 'status' => $p['status'], 'mode' => $p['mode']];
     }
 
     private function paused(SiloContext $actor): bool
@@ -199,7 +202,8 @@ final class Payouts
         }
     }
 
-    private function recentlyReconciled(WorkTransaction $tx): bool
+    /** "funds_reconciled": the latest ledger, wallet, escrow and provider runs all passed within the day. @internal for SupplierPayouts too */
+    public function recentlyReconciled(WorkTransaction $tx): bool
     {
         $latest = $tx->connection()->query("SELECT DISTINCT ON (type) type, status, completed_at FROM ecommerce_reconciliation_runs
             WHERE type IN ('ledger_integrity', 'wallet_projection', 'escrow', 'provider') ORDER BY type, recorded_seq DESC")->fetchAll(\PDO::FETCH_ASSOC);
@@ -249,10 +253,10 @@ final class Payouts
     }
 
     /** @param array<string, mixed> $data */
-    private function event(WorkTransaction $tx, SiloContext $actor, string $type, string $payoutId, array $data): void
+    private function event(WorkTransaction $tx, SiloContext $actor, string $type, string $payoutId, array $data, int $version = 1): void
     {
         $sequence = $type === 'PayoutRequested' ? 1 : 2; // the payout's two events, in order
-        $tx->outbox()->add(new EventEnvelope(Id::generate(IdType::Event), $type, 1, Scope::silo($actor->siloId), 'payout', $payoutId, $sequence,
+        $tx->outbox()->add(new EventEnvelope(Id::generate(IdType::Event), $type, $version, Scope::silo($actor->siloId), 'payout', $payoutId, $sequence,
             $this->clock->now(), 'module-ecommerce', $actor->correlationId, null, $actor->requestId, $data));
     }
 }

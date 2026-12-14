@@ -2,6 +2,23 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Supplier payouts by a service principal (D58, contracts `payment` 0.4.0, pinned at `9bbcbc8`).**
+  - New `Payment\SupplierPayouts`, the engine for the contracts port: `request`, `requestMany`, `send`,
+    `refresh`, `payout`, `forBasis`. Basis-once, netting, the platform funds check and the Ledger journals
+    follow the README.
+  - New `PayoutAdapter` (`startPayout`, `payoutStatus`), which `MoneyOutAdapter` now extends. The test
+    provider pays out; Paystack creates a transfer recipient with the payee account. Both declarations
+    gain `payout`.
+  - `PayeeAccountResult` and payee accounts gain `payout_code`. `SplitCollections` nets around open payouts.
+  - Withdrawals: `payment/payout` gains `source`, `payee_account_id`, `basis` and `netted`. They emit
+    `PayoutRequested` v2 and `PayoutFailed`.
+  - `Evidence` accepts `supplier_payout`. The reconciler's `provider` run covers supplier payouts.
+  - Migration 0015 adds the supplier payouts and payout nettings tables, plus the payee account's
+    `payout_code`.
+  - The manifest gains capability `ecommerce.supplier_payouts`, action `PAY_SUPPLIER` and event
+    `PayoutFailed`.
+  - 134/134 on PostgreSQL 16.
+
 - **Collections split at the provider (D56, contracts `payment` 0.3.0; Rankini's gap G16).**
   - New `Payment\SplitCollections`, the engine for the contracts port: payee accounts, split intents with
     receivable netting, verify with the `split.custody` journal, held shares released by API, refunds with

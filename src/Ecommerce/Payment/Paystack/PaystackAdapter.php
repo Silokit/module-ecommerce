@@ -85,6 +85,7 @@ final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, Redirec
             'supports_idempotency' => false,
             'unknown_outcome_recovery' => 'never start an operation again whose outcome is unknown; read the collection or transfer by our reference, or settle a refund by its notification and the collection\'s status',
             'split_collection' => ['supported' => true, 'max_payees' => 1, 'hold_and_release' => 'none', 'refund_from_settled_share' => 'platform_balance'],
+            'payout' => ['supported' => true, 'needs_recipient' => true],
         ];
     }
 
@@ -159,7 +160,12 @@ final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, Redirec
             'transaction_charge' => $amount->minor - $shares[0]['amount']->minor, 'bearer' => 'account']);
     }
 
-    /** POST /subaccount for a South African bank account; Paystack answers the subaccount code and whether it is verified. */
+    /**
+     * POST /subaccount for a South African bank account; Paystack answers the subaccount code and whether it is verified.
+     * D58: then POST /transferrecipient (type basa) with the same details, kept as the payout code, so a supplier payout
+     * never sends bank details again. A recipient that is not created leaves the code null: the account still takes split
+     * shares, and a payout to it is refused (PAYEE_ACCOUNT_REQUIRED) until it is created again.
+     */
     public function createPayeeAccount(string $providerAccountId, array $destination): PayeeAccountResult
     {
         $number = (string) ($destination['account_number'] ?? '');
@@ -180,7 +186,14 @@ final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, Redirec
             return new PayeeAccountResult($answer->status >= 400 && $answer->status < 500 ? 'refused' : 'unknown', null, $display);
         }
 
-        return new PayeeAccountResult(($data['is_verified'] ?? false) === true ? 'verified' : 'pending', $code, $display);
+        $recipient = $this->call($providerAccountId, 'POST', '/transferrecipient', [
+            'type' => 'basa', 'name' => (string) $destination['holder_name'], 'account_number' => $number,
+            'bank_code' => (string) $destination['bank_code'], 'currency' => 'ZAR',
+        ]);
+        $payoutCode = $recipient !== null && self::ok($recipient) ? $recipient->json()['data']['recipient_code'] ?? null : null;
+
+        return new PayeeAccountResult(($data['is_verified'] ?? false) === true ? 'verified' : 'pending', $code, $display,
+            \is_string($payoutCode) && preg_match('/^RCP_[A-Za-z0-9]{1,64}$/D', $payoutCode) === 1 ? $payoutCode : null);
     }
 
     /** Not offered: Paystack settles a subaccount on its own schedule (declaration `hold_and_release: none`). */

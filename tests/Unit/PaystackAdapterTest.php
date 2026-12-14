@@ -231,4 +231,23 @@ final class PaystackAdapterTest extends TestCase
         }
         self::assertSame('refused', $this->adapter()->startPayout(self::ACCOUNT, 'not-a-recipient', Money::of(9000, 'ZAR'), $payout)->outcome);
     }
+
+    public function testAPayeeAccountIsASubaccountAndATransferRecipient(): void
+    {
+        $destination = ['kind' => 'bank_account', 'country' => 'ZA', 'holder_name' => 'Runner A', 'bank_code' => '250655', 'account_number' => '62000006789'];
+        $this->answer(201, ['status' => true, 'data' => ['subaccount_code' => 'ACCT_8f4s1eq7ml6rlzj', 'is_verified' => true]]);
+        $this->answer(201, ['status' => true, 'data' => ['recipient_code' => 'RCP_t0ki6ar8bq3q8ry']]);
+        $r = $this->adapter()->createPayeeAccount(self::ACCOUNT, $destination);
+        self::assertSame(['verified', 'ACCT_8f4s1eq7ml6rlzj', 'RCP_t0ki6ar8bq3q8ry', 'Bank ****6789'], [$r->status, $r->providerCode, $r->payoutCode, $r->display]);
+        self::assertSame([['POST', 'https://api.paystack.co/subaccount'], ['POST', 'https://api.paystack.co/transferrecipient']],
+            array_map(static fn (array $s): array => [$s[0], $s[1]], $this->sent));
+        self::assertSame(['type' => 'basa', 'name' => 'Runner A', 'account_number' => '62000006789', 'bank_code' => '250655', 'currency' => 'ZAR'],
+            json_decode((string) $this->sent[1][3], true));
+
+        // No recipient: the account still takes split shares; a payout to it is refused until it has one.
+        $this->sent = [];
+        $this->answer(201, ['status' => true, 'data' => ['subaccount_code' => 'ACCT_abc', 'is_verified' => true]]);
+        $this->answer(500, ['status' => false]);
+        self::assertSame(['verified', null], [($r = $this->adapter()->createPayeeAccount(self::ACCOUNT, $destination))->status, $r->payoutCode]);
+    }
 }

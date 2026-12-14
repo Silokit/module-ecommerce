@@ -279,6 +279,41 @@ reading Paystack settlements to settle its shares, and a Silo setting for the gr
 today). Tests: `SplitCollectionsPgTest` (Example A held and released, unknown releases, refunds before
 and after release, netting, overdue and write-off, refusals).
 
+## Built so far: supplier payouts (D58, contracts `payment` 0.4.0)
+
+`Payment\SupplierPayouts` implements `module-core-contracts`' `Payment\SupplierPayouts`: the platform pays a
+payee's verified payee account (D56) from its own money, for a **basis** (the application's `service_ref` and a
+purpose such as `runner_delivery`). Only the operator service principal pays, under Policy `PAY_SUPPLIER` on
+`payout` (sensitive), with `payment/evidence-supplier-payout`.
+
+- **Never twice.** One live payout per Silo, basis and payee account (`PAYOUT_BASIS_PAID`), whatever the key;
+  a failed one may be replaced. Requests are serialized on the key, then the basis, then the platform's funds,
+  and a partial unique index holds the basis in the database too.
+- **The Ledger.** Reserved: Dr `supplier_expense:<cur>`, Cr `supplier_payable:<pya>:<cur>` (purpose `payable`,
+  owned by the payee's PERSONA). Succeeded: Dr the payable, Cr `custody` for what is sent and `payee_receivable`
+  for what netting took. Failed: the reserving journal is reversed.
+- **Funds.** `custody` less what platform payouts in flight will send must cover this one (`INSUFFICIENT_FUNDS`).
+- **Receivables.** An overdue one stops the payout (`RECEIVABLE_OVERDUE`); open ones are netted, oldest due first,
+  and collected when the payout succeeds. Netted to nothing, the payout succeeds without a provider call.
+- **The provider call.** `request()` only reserves. `send()` commits `submitted`, then calls `startPayout` once
+  with the payout id as reference: refused → failed, accepted → submitted until `refresh()` reads it, anything
+  else → unknown, which `refresh()` reads and nothing sends again. `requestMany()` takes up to 100 requests,
+  each in its own unit of work.
+- **Destination.** The payee account's `payout_code` (Paystack's transfer recipient, created with the payee
+  account; the test provider's `TEST_RCP_…`). Without one, where the declaration's `payout.needs_recipient` is
+  true, the payout is refused (`PAYEE_ACCOUNT_REQUIRED`).
+- **Reconciliation.** The `provider` run refreshes open supplier payouts, reports those still unknown, and checks
+  succeeded ones against the provider's transfers.
+- **Storage.** Table `ecommerce_supplier_payouts` (migration 0015), apart from withdrawals because
+  `ecommerce_payouts`' wallet and evidence constraints are a withdrawal's and migrations only add; payout ids are
+  unique across both tables. Netting is in `ecommerce_payout_nettings`.
+
+Not yet: withdrawals still have their outcome reported by the application. The engine can't call the provider for
+them, because a withdrawal doesn't record which provider and account it pays through. Payout webhooks are not
+applied yet either; `refresh()` and reconciliation read the outcome instead. Tests: `SupplierPayoutsPgTest`
+(a runner fee paid once, refused and replaced, unknown never resent, netted, netted to nothing, overdue, two
+payouts against one balance, refusals, many payees, three requests for one basis at the same instant).
+
 ## Gate 2 proof tests (contracts `conformance/proof-tests.yaml`)
 
 | Proof test | Status |

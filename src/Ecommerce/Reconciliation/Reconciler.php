@@ -15,6 +15,7 @@ use SiloKit\Contracts\Money\Money;
 use SiloKit\Contracts\Recovery\FinancialRecovery;
 use SiloKit\Contracts\Time\Clock;
 use SiloKit\Ecommerce\Payment\PaymentIntents;
+use SiloKit\Ecommerce\Payment\SupplierPayouts;
 use SiloKit\Ecommerce\Wallet\Wallets;
 
 /**
@@ -37,6 +38,8 @@ final class Reconciler implements FinancialRecovery
         private readonly Wallets $wallets,
         private readonly \Closure $contextFor,
         private readonly Clock $clock,
+        /** D58 S9: supplier payouts are matched against the provider's transfers in the same `provider` run. */
+        private readonly ?SupplierPayouts $supplierPayouts = null,
     ) {
     }
 
@@ -170,9 +173,49 @@ final class Reconciler implements FinancialRecovery
                     'expected' => $expected, 'actual' => $status->amount?->toContract()];
             }
         }
+        $out = [...$out, ...$this->supplierPayouts($context)];
         foreach ($legs as $leg) {
             $out[] = ['reference' => $leg, 'description' => str_starts_with($leg, 'pot_') ? 'A payout\'s provider outcome is unknown'
                 : 'A refund leg\'s provider outcome is unknown', 'expected' => null, 'actual' => null];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Supplier payouts: an open one is read (never sent again) and is a discrepancy while still unknown; a succeeded
+     * one must be a success of the same amount at the provider.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function supplierPayouts(SiloContext $context): array
+    {
+        if ($this->supplierPayouts === null) {
+            return [];
+        }
+        [$open, $paid] = $this->work->run($context, fn (WorkTransaction $tx): array => [$this->supplierPayouts->open($tx), $this->supplierPayouts->paid($tx)]);
+        $out = [];
+        foreach ($open as $id) {
+            try {
+                $after = $this->supplierPayouts->refresh($context, Id::of(IdType::Payout, $id));
+            } catch (\Throwable) {
+                $after = ['status' => 'unknown', 'amount' => null];
+            }
+            if ($after['status'] === 'unknown') {
+                $out[] = ['reference' => $id, 'description' => 'A supplier payout\'s provider outcome is unknown', 'expected' => $after['amount'], 'actual' => null];
+            }
+        }
+        foreach ($paid as $p) {
+            try {
+                $status = $this->supplierPayouts->providerStatus($p['provider'], $p['provider_account_id'], $p['payout_id']);
+            } catch (\Throwable) {
+                $out[] = ['reference' => $p['payout_id'], 'description' => 'The provider could not be asked', 'expected' => $p['sent']->toContract(), 'actual' => null];
+                continue;
+            }
+            if ($status->status !== 'succeeded' || ($status->amount !== null && !$status->amount->equals($p['sent']))) {
+                $out[] = ['reference' => $p['payout_id'], 'description' => "Paid here, but the provider reports {$status->status}",
+                    'expected' => $p['sent']->toContract(), 'actual' => $status->amount?->toContract()];
+            }
         }
 
         return $out;

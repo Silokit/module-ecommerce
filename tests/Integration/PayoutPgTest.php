@@ -138,10 +138,11 @@ final class PayoutPgTest extends PgTestCase implements FreezeCheck, RecoveryPaus
         self::assertSame('6000', $this->available());
         $clearing = $this->tx(fn (WorkTransaction $tx) => $this->ledger->accountByCode($tx, 'payout_clearing:zar'))['account_id'];
         self::assertSame('-4000', $this->tx(fn (WorkTransaction $tx) => $this->ledger->balances($tx, [$clearing]))[$clearing]['net']);
-        $events = self::$admin->query("SELECT event->>'event_type' AS t, event->'data' AS d FROM silokit_outbox_messages WHERE event->'aggregate'->>'id' = '{$p['payout_id']}' ORDER BY (event->'aggregate'->>'sequence')::int")->fetchAll();
-        self::assertSame(['PayoutRequested', 'PayoutCompleted'], array_column($events, 't'));
+        $events = self::$admin->query("SELECT event->>'event_type' AS t, event->>'event_version' AS v, event->'data' AS d FROM silokit_outbox_messages
+            WHERE event->'aggregate'->>'id' = '{$p['payout_id']}' ORDER BY (event->'aggregate'->>'sequence')::int")->fetchAll();
+        self::assertSame(['PayoutRequested:2', 'PayoutCompleted:1'], array_map(static fn (array $e): string => "{$e['t']}:{$e['v']}", $events), 'D58: PayoutRequested v2');
         foreach ($events as $e) {
-            self::valid(json_decode($e['d'], true), "events/{$e['t']}.v1.schema.json");
+            self::valid(json_decode($e['d'], true), "events/{$e['t']}.v{$e['v']}.schema.json");
         }
     }
 

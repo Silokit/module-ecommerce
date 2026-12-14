@@ -20,6 +20,7 @@ use SiloKit\Ecommerce\Order\Orders;
 use SiloKit\Ecommerce\Payment\PaymentIntents;
 use SiloKit\Ecommerce\Payment\Payouts;
 use SiloKit\Ecommerce\Payment\SplitCollections;
+use SiloKit\Ecommerce\Payment\SupplierPayouts;
 use SiloKit\Ecommerce\Payment\TestProvider;
 use SiloKit\Ecommerce\Payment\WebhookSecrets;
 use SiloKit\Ecommerce\Payment\Webhooks;
@@ -51,6 +52,7 @@ final class EcommerceModule implements Provider, Extension
         public readonly GigEscrows $gigEscrows,
         public readonly TestProvider $testProvider,
         public readonly SplitCollections $splits,
+        public readonly SupplierPayouts $supplierPayouts,
         private readonly Clock $clock,
     ) {
     }
@@ -94,14 +96,16 @@ final class EcommerceModule implements Provider, Extension
             }
         }, $clock, $signals);
         $payouts = new Payouts($ledger, $wallets, $auth, $freezes, $services->recoveryPause(), $clock, $splits);
+        $supplierPayouts = new SupplierPayouts([TestProvider::NAME => $test], $services->work(), $ledger, $auth, $freezes, $services->recoveryPause(), $clock,
+            $splits, $payouts);
 
         return new self($services->work(), $ledger, $wallets, $fees, $escrows, $orders, $payments, $webhooks, $payouts,
-            new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $splits, $clock);
+            new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $splits, $supplierPayouts, $clock);
     }
 
     /** Reconciliation, acting in each Silo as the context $contextFor gives (a finance service principal or persona). */
     public function reconciler(\Closure $contextFor): Reconciler
     {
-        return new Reconciler($this->work, $this->payments, $this->wallets, $contextFor, $this->clock);
+        return new Reconciler($this->work, $this->payments, $this->wallets, $contextFor, $this->clock, $this->supplierPayouts);
     }
 }

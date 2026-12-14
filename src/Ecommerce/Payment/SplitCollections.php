@@ -106,8 +106,9 @@ final class SplitCollections implements SplitCollectionsPort
             $id = Id::generate(IdType::PayeeAccount);
             $status = match ($result->status) { 'verified' => 'verified', 'pending' => 'pending', default => 'refused' };
             $tx->connection()->prepare('INSERT INTO ecommerce_payee_accounts (payee_account_id, persona_id, provider, provider_account_id, provider_code,
-                    display, status, operator_principal, idempotency_key_hash, verified_at) VALUES (:id, :p, :pr, :a, :c, :d, :s, :o, :h, :v)')
+                    payout_code, display, status, operator_principal, idempotency_key_hash, verified_at) VALUES (:id, :p, :pr, :a, :c, :pc, :d, :s, :o, :h, :v)')
                 ->execute(['id' => $id->value, 'p' => $personaId->value, 'pr' => $provider, 'a' => $providerAccountId->value, 'c' => $result->providerCode,
+                    'pc' => $status === 'refused' ? null : $result->payoutCode,
                     'd' => $result->display, 's' => $status, 'o' => $operator->principal->id()->value, 'h' => $key->hash(),
                     'v' => $status === 'verified' ? $this->clock->now()->toString() : null]);
             $tx->audit()->record($operator, 'CREATE', 'payee_account', $id->value, $status === 'refused' ? AuditResult::Failed : AuditResult::Success,
@@ -129,7 +130,7 @@ final class SplitCollections implements SplitCollectionsPort
         $r = $q->fetch(\PDO::FETCH_ASSOC) ?: throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown payee account.');
 
         return ['payee_account_id' => $r['payee_account_id'], 'silo_id' => $r['silo_id'], 'persona_id' => $r['persona_id'], 'provider' => $r['provider'],
-            'provider_account_id' => $r['provider_account_id'], 'provider_code' => $r['provider_code'], 'display' => $r['display'], 'status' => $r['status'],
+            'provider_account_id' => $r['provider_account_id'], 'provider_code' => $r['provider_code'], 'payout_code' => $r['payout_code'], 'display' => $r['display'], 'status' => $r['status'],
             'created_at' => self::ts($r['created_at']), 'verified_at' => $r['verified_at'] === null ? null : self::ts($r['verified_at'])];
     }
 
@@ -628,8 +629,11 @@ final class SplitCollections implements SplitCollectionsPort
         $pending = $tx->connection()->prepare("SELECT 1 FROM ecommerce_receivable_nettings n JOIN ecommerce_payment_intents i ON i.payment_intent_id = n.payment_intent_id
             WHERE n.receivable_id = :r AND n.applied_journal_id IS NULL AND i.status IN ('created', 'pending', 'unknown')");
         $pending->execute(['r' => $r['receivable_id']]);
-        if ($pending->fetchColumn() !== false) {
-            throw new SiloKitException(ErrorCode::InvalidTransition, 'A collection that nets this receivable is still open.');
+        $payout = $tx->connection()->prepare("SELECT 1 FROM ecommerce_payout_nettings n JOIN ecommerce_supplier_payouts p ON p.payout_id = n.payout_id
+            WHERE n.receivable_id = :r AND n.applied_journal_id IS NULL AND p.status IN ('requested', 'reserved', 'submitted', 'unknown')");
+        $payout->execute(['r' => $r['receivable_id']]);
+        if ($pending->fetchColumn() !== false || $payout->fetchColumn() !== false) {
+            throw new SiloKitException(ErrorCode::InvalidTransition, 'A collection or payout that nets this receivable is still open.');
         }
         $left = Money::of((int) $r['left_minor'], $r['currency']);
         $this->ledger->post($tx, $actor, JournalCommand::fromContract(['transaction_ref' => ['type' => 'receivable_write_off', 'id' => $r['receivable_id']],
@@ -694,13 +698,14 @@ final class SplitCollections implements SplitCollectionsPort
         }
     }
 
-    private function collectReceivable(WorkTransaction $tx, SiloContext $actor, string $receivableId, int $minor): void
+    /** @internal for SupplierPayouts: records a collection of a receivable netted elsewhere. */
+    public function collectReceivable(WorkTransaction $tx, SiloContext $actor, string $receivableId, int $minor, string $how = 'netted from a split share'): void
     {
         $tx->connection()->prepare("UPDATE ecommerce_receivables SET collected_minor = collected_minor + :m,
                 status = CASE WHEN collected_minor + :m2 + written_off_minor >= amount_minor THEN 'collected' ELSE 'open' END WHERE receivable_id = :r")
             ->execute(['m' => (string) $minor, 'm2' => (string) $minor, 'r' => $receivableId]);
         $doc = $this->receivable($tx, Id::of(IdType::Receivable, $receivableId));
-        $tx->audit()->record($actor, 'COLLECT', 'receivable', $receivableId, AuditResult::Success, 'netted from a split share', null,
+        $tx->audit()->record($actor, 'COLLECT', 'receivable', $receivableId, AuditResult::Success, $how, null,
             ['collected' => $doc['collected'], 'status' => $doc['status']]);
         $this->event($tx, $actor, 'ReceivableCollected', 'receivable', $receivableId, 2,
             ['receivable_id' => $receivableId, 'amount' => $doc['amount'], 'collected' => $doc['collected'], 'status' => $doc['status']]);
@@ -859,12 +864,13 @@ final class SplitCollections implements SplitCollectionsPort
     }
 
     /**
-     * Open receivables of these payees that netting may still take, oldest due first, locked.
+     * Open receivables of these payees that netting may still take, oldest due first, locked: less what open
+     * collections and payouts not yet ended already net. @internal for SupplierPayouts too.
      *
      * @param list<string> $personas
      * @return list<array{receivable_id: string, payee_persona_id: string, outstanding: int}>
      */
-    private function nettable(WorkTransaction $tx, array $personas, Currency $currency): array
+    public function nettable(WorkTransaction $tx, array $personas, Currency $currency): array
     {
         if ($personas === []) {
             return [];
@@ -872,7 +878,9 @@ final class SplitCollections implements SplitCollectionsPort
         $in = implode(', ', array_fill(0, \count($personas), '?'));
         $q = $tx->connection()->prepare("SELECT r.receivable_id, r.payee_persona_id, (r.amount_minor - r.collected_minor - r.written_off_minor
                 - COALESCE((SELECT sum(n.amount_minor) FROM ecommerce_receivable_nettings n JOIN ecommerce_payment_intents i ON i.payment_intent_id = n.payment_intent_id
-                    WHERE n.receivable_id = r.receivable_id AND n.applied_journal_id IS NULL AND i.status IN ('created', 'pending', 'unknown')), 0))::text AS outstanding
+                    WHERE n.receivable_id = r.receivable_id AND n.applied_journal_id IS NULL AND i.status IN ('created', 'pending', 'unknown')), 0)
+                - COALESCE((SELECT sum(n.amount_minor) FROM ecommerce_payout_nettings n JOIN ecommerce_supplier_payouts p ON p.payout_id = n.payout_id
+                    WHERE n.receivable_id = r.receivable_id AND n.applied_journal_id IS NULL AND p.status IN ('requested', 'reserved', 'submitted', 'unknown')), 0))::text AS outstanding
             FROM ecommerce_receivables r WHERE r.status = 'open' AND r.currency = ? AND r.payee_persona_id IN ({$in})
             ORDER BY r.due_at, r.created_at, r.receivable_id FOR UPDATE");
         $q->execute([$currency->code, ...$personas]);
@@ -909,7 +917,8 @@ final class SplitCollections implements SplitCollectionsPort
             'hold' => $s['hold']], $shares);
     }
 
-    private function custodyAccount(WorkTransaction $tx, SiloContext $actor, Currency $currency): string
+    /** @internal the platform's balance at the provider */
+    public function custodyAccount(WorkTransaction $tx, SiloContext $actor, Currency $currency): string
     {
         return $this->ledger->ensureAccount($tx, $actor, 'custody:' . strtolower($currency->code), 'asset', 'custody', $currency)['account_id'];
     }

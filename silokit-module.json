@@ -45,6 +45,11 @@
       "id": "ecommerce.splits",
       "extension_contract": "SiloKit\\Contracts\\Payment\\SplitCollections",
       "extension_contract_version": "0.3.0"
+    },
+    {
+      "id": "ecommerce.supplier_payouts",
+      "extension_contract": "SiloKit\\Contracts\\Payment\\SupplierPayouts",
+      "extension_contract_version": "0.4.0"
     }
   ],
   "permissions": {
@@ -61,6 +66,7 @@
       "DELIVER",
       "DISPUTE",
       "OPEN_ACCOUNT",
+      "PAY_SUPPLIER",
       "POST_JOURNAL",
       "RECEIVE_WEBHOOK",
       "RECONCILE",
@@ -87,6 +93,7 @@
       "OrderConfirmed",
       "PayoutRequested",
       "PayoutCompleted",
+      "PayoutFailed",
       "PayeeAccountVerified",
       "SplitShareChanged",
       "ReceivableOpened",

@@ -15,8 +15,11 @@ use SiloKit\Contracts\Money\Money;
  * Splits (D56): payee accounts, split collections whose shares it holds and releases by API, and refunds. Given a
  * state file (development only), its "API" survives between requests, so a web app's checkout can be paid on a
  * page of its own (`pay()`).
+ *
+ * Payouts (D58): to a payee account's payout code. Accepted payouts answer `$payoutResult` when read; every call is
+ * counted in `$payoutCalls`, so tests can see a payout is never sent twice.
  */
-final class TestProvider implements ProviderAdapter, SplitAdapter
+final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
 {
     public const NAME = 'silokit_test';
     private const WINDOW = 300;
@@ -30,6 +33,14 @@ final class TestProvider implements ProviderAdapter, SplitAdapter
     public array $refunds = [];
     /** What a refund or a release answers: accepted, refused or unknown. */
     public string $moneyOutOutcome = 'accepted';
+    /** @var array<string, array{code: string, amount: int, currency: string, status: string}> payout reference => payout */
+    public array $payouts = [];
+    /** What starting a payout answers: accepted, refused or unknown. */
+    public string $payoutOutcome = 'accepted';
+    /** What reading an accepted payout answers: succeeded, pending, failed or reversed. */
+    public string $payoutResult = 'succeeded';
+    /** @var list<string> every payout reference startPayout was called with, in order */
+    public array $payoutCalls = [];
 
     public function __construct(private readonly ?string $stateFile = null)
     {
@@ -60,6 +71,7 @@ final class TestProvider implements ProviderAdapter, SplitAdapter
             'supports_idempotency' => true,
             'unknown_outcome_recovery' => 'read collection status by provider reference; never retry a collection blindly',
             'split_collection' => ['supported' => true, 'max_payees' => 5, 'hold_and_release' => 'api', 'refund_from_settled_share' => 'platform_balance'],
+            'payout' => ['supported' => true, 'needs_recipient' => true],
         ];
     }
 
@@ -121,7 +133,7 @@ final class TestProvider implements ProviderAdapter, SplitAdapter
             return new PayeeAccountResult('refused', null, $display);
         }
 
-        return new PayeeAccountResult('verified', 'TEST_SUB_' . strtoupper(bin2hex(random_bytes(6))), $display);
+        return new PayeeAccountResult('verified', 'TEST_SUB_' . strtoupper(bin2hex(random_bytes(6))), $display, 'TEST_RCP_' . strtoupper(bin2hex(random_bytes(6))));
     }
 
     public function splitCheckout(array $intent, array $shares, array $payer): CheckoutSession
@@ -187,6 +199,46 @@ final class TestProvider implements ProviderAdapter, SplitAdapter
         return new MoneyOutStatus($this->unreachable ? 'unknown' : $this->refunds[$refundReference] ?? 'unknown', $refundReference);
     }
 
+    public function startPayout(string $providerAccountId, string $providerDestinationRef, Money $amount, string $payoutReference): ProviderOutcome
+    {
+        $this->load();
+        $this->payoutCalls[] = $payoutReference;
+        if ($this->unreachable || $this->payoutOutcome === 'unknown') {
+            $this->save();
+
+            return new ProviderOutcome('unknown', null, 'no_response');
+        }
+        if ($this->payoutOutcome === 'refused' || !str_starts_with($providerDestinationRef, 'TEST_RCP_') || isset($this->payouts[$payoutReference])) {
+            $this->save();
+
+            return new ProviderOutcome('refused', null, 'invalid_request');
+        }
+        $this->payouts[$payoutReference] = ['code' => $providerDestinationRef, 'amount' => $amount->minor, 'currency' => $amount->currency->code, 'status' => 'pending'];
+        $this->save();
+
+        return new ProviderOutcome('accepted', $payoutReference);
+    }
+
+    public function payoutStatus(string $providerAccountId, string $payoutReference): MoneyOutStatus
+    {
+        $this->load();
+        $p = $this->payouts[$payoutReference] ?? null;
+        if ($this->unreachable || $p === null) {
+            return new MoneyOutStatus('unknown', $payoutReference);
+        }
+        $status = $p['status'] === 'pending' ? $this->payoutResult : $p['status'];
+
+        return new MoneyOutStatus($status, $payoutReference, Money::of($p['amount'], $p['currency']));
+    }
+
+    /** Tests: the provider received a payout whose answer was lost (the call timed out after it went through). */
+    public function receivedPayout(string $payoutReference, string $code, Money $amount): void
+    {
+        $this->load();
+        $this->payouts[$payoutReference] = ['code' => $code, 'amount' => $amount->minor, 'currency' => $amount->currency->code, 'status' => 'pending'];
+        $this->save();
+    }
+
     /** Development and tests: the payer paid a collection in full. */
     public function pay(string $providerReference, Money $amount, string $at): void
     {
@@ -217,6 +269,8 @@ final class TestProvider implements ProviderAdapter, SplitAdapter
         }
         $this->shares = $state['shares'] ?? [];
         $this->refunds = $state['refunds'] ?? [];
+        $this->payouts = $state['payouts'] ?? [];
+        $this->payoutCalls = $state['payout_calls'] ?? [];
     }
 
     private function save(): void
@@ -230,7 +284,8 @@ final class TestProvider implements ProviderAdapter, SplitAdapter
                 'custody' => $c->intoApprovedCustody];
         }
         is_dir(\dirname($this->stateFile)) || mkdir(\dirname($this->stateFile), 0775, true);
-        file_put_contents($this->stateFile, json_encode(['collections' => $collections, 'shares' => $this->shares, 'refunds' => $this->refunds],
+        file_put_contents($this->stateFile, json_encode(['collections' => $collections, 'shares' => $this->shares, 'refunds' => $this->refunds,
+            'payouts' => $this->payouts, 'payout_calls' => $this->payoutCalls],
             JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT), LOCK_EX);
     }
 
