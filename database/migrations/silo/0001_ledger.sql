@@ -9,13 +9,21 @@
 --   * one journal per business transaction (spec 6.10.1).
 -- Isolation comes from Core: silokit_protect_table(). Migrations only add.
 
+-- Account purposes are a lookup table, not a CHECK (D57, as D49 did for Core's change types): a purpose
+-- the contracts add is one INSERT in a later migration; none is changed or removed. Global, the same in
+-- every Silo, and readable only.
+CREATE TABLE ecommerce_account_purposes (
+    purpose text PRIMARY KEY CHECK (purpose ~ '^[a-z][a-z_]{1,63}$')
+);
+INSERT INTO ecommerce_account_purposes (purpose) VALUES ('custody'), ('clearing'), ('escrow_liability'), ('payable'), ('fee_payable'),
+    ('unallocated_funds'), ('reversal_receivable'), ('loss'), ('fx_clearing'), ('provider_fee_clearing'), ('other');
+
 CREATE TABLE ecommerce_accounts (
     silo_id          text        NOT NULL DEFAULT silokit_current_silo(),
     account_id       text        PRIMARY KEY CHECK (account_id ~ '^acc_[0-9A-HJKMNP-TV-Z]{26}$'),
     code             text        NOT NULL CHECK (code ~ '^[a-z][a-z0-9_.:-]+$'),
     type             text        NOT NULL CHECK (type IN ('asset', 'liability', 'equity', 'revenue', 'expense')),
-    purpose          text        NOT NULL CHECK (purpose IN ('custody', 'clearing', 'escrow_liability', 'payable', 'fee_payable',
-                                     'unallocated_funds', 'reversal_receivable', 'loss', 'fx_clearing', 'other')),
+    purpose          text        NOT NULL REFERENCES ecommerce_account_purposes (purpose),
     currency         text        NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
     owner_persona_id text        NULL CHECK (owner_persona_id ~ '^psn_[0-9A-HJKMNP-TV-Z]{26}$'),
     status           text        NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
@@ -68,6 +76,10 @@ END $$;
 CREATE TRIGGER ecommerce_journals_append_only BEFORE UPDATE OR DELETE ON ecommerce_journals
     FOR EACH ROW EXECUTE FUNCTION ecommerce_ledger_append_only();
 CREATE TRIGGER ecommerce_journals_no_truncate BEFORE TRUNCATE ON ecommerce_journals
+    FOR EACH STATEMENT EXECUTE FUNCTION ecommerce_ledger_append_only();
+CREATE TRIGGER ecommerce_account_purposes_append_only BEFORE UPDATE OR DELETE ON ecommerce_account_purposes
+    FOR EACH ROW EXECUTE FUNCTION ecommerce_ledger_append_only();
+CREATE TRIGGER ecommerce_account_purposes_no_truncate BEFORE TRUNCATE ON ecommerce_account_purposes
     FOR EACH STATEMENT EXECUTE FUNCTION ecommerce_ledger_append_only();
 CREATE TRIGGER ecommerce_journal_lines_append_only BEFORE UPDATE OR DELETE ON ecommerce_journal_lines
     FOR EACH ROW EXECUTE FUNCTION ecommerce_ledger_append_only();

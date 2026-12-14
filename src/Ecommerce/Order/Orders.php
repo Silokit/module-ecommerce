@@ -68,6 +68,7 @@ final class Orders implements FundingListener
         $p = $q->fetch(\PDO::FETCH_ASSOC) ?: throw new SiloKitException(ErrorCode::ResourceNotFound, 'Unknown product.');
 
         return ['product_id' => $p['product_id'], 'silo_id' => $p['silo_id'], 'name' => $p['name'], 'price' => ['amount' => $p['price'], 'currency' => $p['currency']],
+            'pricing_mode' => 'fixed', 'maximum' => null, 'step' => null, // payer-chosen prices are not built here yet
             'status' => $p['status'], 'version' => (int) $p['version']];
     }
 

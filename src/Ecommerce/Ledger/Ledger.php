@@ -36,7 +36,7 @@ final class Ledger
 {
     public const ACCOUNT_TYPES = ['asset', 'liability', 'equity', 'revenue', 'expense'];
     public const PURPOSES = ['custody', 'clearing', 'escrow_liability', 'payable', 'fee_payable', 'unallocated_funds',
-        'reversal_receivable', 'loss', 'fx_clearing', 'other'];
+        'reversal_receivable', 'loss', 'fx_clearing', 'provider_fee_clearing', 'agent_clearing', 'payee_share', 'payee_receivable', 'other'];
 
     public function __construct(private readonly Clock $clock)
     {

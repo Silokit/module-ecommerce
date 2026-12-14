@@ -510,10 +510,12 @@ final class Escrows
             'silo_id' => $row['silo_id'],
             'order_id' => $row['order_id'],
             'gig_id' => $row['gig_id'],
+            'service' => null, // service escrows (D41) are not built here yet
             'expected' => ['amount' => $row['expected_minor'], 'currency' => $row['currency']],
             'state' => $row['state'],
             'amounts' => $engine->amounts(),
             'fee_rule_id' => $row['fee_rule_id'],
+            'provider_fee_policy_id' => null, // provider fee policies are not built here yet
             'version' => (int) $row['version'],
             'open_case_ids' => [],
             'created_at' => self::ts($row['created_at']),
@@ -828,6 +830,7 @@ final class Escrows
             'kind' => $l['kind'],
             'gross' => ['amount' => $l['gross_minor'], 'currency' => $l['currency']],
             'fee' => ['amount' => $l['fee_minor'], 'currency' => $l['currency']],
+            'provider_fee' => ['amount' => '0', 'currency' => $l['currency']], // provider fees are not allocated here yet
             'beneficiary_ref' => $l['beneficiary_ref'],
             'authorization' => ['policy_decision_id' => $l['policy_decision_id'], 'evidence_id' => $l['evidence_id']],
             'status' => $l['status'],

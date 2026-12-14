@@ -40,6 +40,11 @@
       "id": "ecommerce.payouts",
       "extension_contract": "SiloKit\\Ecommerce\\Payment\\Payouts",
       "extension_contract_version": "0.1.0"
+    },
+    {
+      "id": "ecommerce.splits",
+      "extension_contract": "SiloKit\\Contracts\\Payment\\SplitCollections",
+      "extension_contract_version": "0.3.0"
     }
   ],
   "permissions": {
@@ -64,7 +69,8 @@
       "REVERSE_JOURNAL",
       "SHIP",
       "WITHDRAW",
-      "WITHDRAW_DISPUTE"
+      "WITHDRAW_DISPUTE",
+      "WRITE_OFF"
     ]
   },
   "events": {
@@ -80,7 +86,11 @@
       "OrderDelivered",
       "OrderConfirmed",
       "PayoutRequested",
-      "PayoutCompleted"
+      "PayoutCompleted",
+      "PayeeAccountVerified",
+      "SplitShareChanged",
+      "ReceivableOpened",
+      "ReceivableCollected"
     ],
     "subscribes": []
   },

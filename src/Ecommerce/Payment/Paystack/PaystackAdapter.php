@@ -13,6 +13,8 @@ use SiloKit\Ecommerce\Payment\Http\Response;
 use SiloKit\Ecommerce\Payment\Http\Transport;
 use SiloKit\Ecommerce\Payment\Http\TransportFailure;
 use SiloKit\Ecommerce\Payment\MoneyOutAdapter;
+use SiloKit\Ecommerce\Payment\PayeeAccountResult;
+use SiloKit\Ecommerce\Payment\SplitAdapter;
 use SiloKit\Ecommerce\Payment\MoneyOutEvent;
 use SiloKit\Ecommerce\Payment\MoneyOutStatus;
 use SiloKit\Ecommerce\Payment\PayoutDestination;
@@ -36,7 +38,7 @@ use SiloKit\Ecommerce\Payment\RedirectCheckout;
  * notifications carry no account, so the collection carries ours in `metadata.silokit_provider_account_id`
  * and it comes back inside the signed body. Amounts are Paystack subunits (cents), integers only.
  */
-final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, RedirectCheckout
+final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, RedirectCheckout, SplitAdapter
 {
     public const NAME = 'paystack';
     private const TIMEOUT = 20;
@@ -82,6 +84,7 @@ final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, Redirec
             'replay_protection' => 'provider_event_id_only',
             'supports_idempotency' => false,
             'unknown_outcome_recovery' => 'never start an operation again whose outcome is unknown; read the collection or transfer by our reference, or settle a refund by its notification and the collection\'s status',
+            'split_collection' => ['supported' => true, 'max_payees' => 1, 'hold_and_release' => 'none', 'refund_from_settled_share' => 'platform_balance'],
         ];
     }
 
@@ -133,13 +136,74 @@ final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, Redirec
 
     public function checkout(array $intent): CheckoutSession
     {
+        return $this->initialize($intent, ($this->payer)($intent), []);
+    }
+
+    /**
+     * D56: one payee per collection, as a Paystack subaccount; the platform share is the transaction charge, and
+     * the platform bears Paystack's fee (`bearer` account) until a provider fee policy says otherwise. Paystack
+     * settles the subaccount on its own schedule: shares are never held here (`hold_and_release: none`).
+     */
+    public function splitCheckout(array $intent, array $shares, array $payer): CheckoutSession
+    {
+        if (\count($shares) !== 1 || preg_match('/^ACCT_[A-Za-z0-9]{1,64}$/D', $shares[0]['provider_code']) !== 1) {
+            throw new SiloKitException(ErrorCode::SplitNotSupported, 'This Paystack adapter splits to one subaccount per collection.');
+        }
+        $amount = Money::fromContract((array) ($intent['amount'] ?? []));
+        $payer += ($this->payer)($intent);
+        if (isset($payer['return_url'])) {
+            $payer['callback_url'] = $payer['return_url'];
+        }
+
+        return $this->initialize($intent, $payer, ['subaccount' => $shares[0]['provider_code'],
+            'transaction_charge' => $amount->minor - $shares[0]['amount']->minor, 'bearer' => 'account']);
+    }
+
+    /** POST /subaccount for a South African bank account; Paystack answers the subaccount code and whether it is verified. */
+    public function createPayeeAccount(string $providerAccountId, array $destination): PayeeAccountResult
+    {
+        $number = (string) ($destination['account_number'] ?? '');
+        $display = PayeeAccountResult::mask('Bank', $number === '' ? '0000' : $number);
+        if (($destination['kind'] ?? null) !== 'bank_account' || ($destination['country'] ?? null) !== 'ZA' || $number === '') {
+            return new PayeeAccountResult('not_supported', null, $display);
+        }
+        $answer = $this->call($providerAccountId, 'POST', '/subaccount', [
+            'business_name' => (string) ($destination['business_name'] ?? $destination['holder_name']), 'settlement_bank' => (string) $destination['bank_code'],
+            'account_number' => $number, 'percentage_charge' => 0,
+        ]);
+        if ($answer === null || $answer->status >= 500 || \in_array($answer->status, [401, 403, 408, 429], true)) {
+            return new PayeeAccountResult('unknown', null, $display);
+        }
+        $data = self::ok($answer) ? $answer->json()['data'] ?? null : null;
+        $code = \is_array($data) ? $data['subaccount_code'] ?? null : null;
+        if (!\is_string($code) || preg_match('/^ACCT_[A-Za-z0-9]{1,64}$/D', $code) !== 1) {
+            return new PayeeAccountResult($answer->status >= 400 && $answer->status < 500 ? 'refused' : 'unknown', null, $display);
+        }
+
+        return new PayeeAccountResult(($data['is_verified'] ?? false) === true ? 'verified' : 'pending', $code, $display);
+    }
+
+    /** Not offered: Paystack settles a subaccount on its own schedule (declaration `hold_and_release: none`). */
+    public function releaseShare(string $providerAccountId, string $collectionReference, string $providerCode, Money $amount, string $shareReference): ProviderOutcome
+    {
+        return new ProviderOutcome('refused', null, 'not_supported');
+    }
+
+    /** No documented way to read one subaccount's share of a transaction: reconciliation reads settlements instead. */
+    public function shareStatus(string $providerAccountId, string $collectionReference, string $providerCode): string
+    {
+        return 'unknown';
+    }
+
+    /** @param array<string, mixed> $intent @param array<string, mixed> $payer @param array<string, mixed> $split */
+    private function initialize(array $intent, array $payer, array $split): CheckoutSession
+    {
         $account = (string) ($intent['provider_account_id'] ?? '');
         $reference = (string) ($intent['payment_intent_id'] ?? '');
         $amount = Money::fromContract((array) ($intent['amount'] ?? []));
         if ($amount->currency->code !== 'ZAR') {
             throw new SiloKitException(ErrorCode::ValidationFailed, 'This Paystack adapter collects ZAR only.');
         }
-        $payer = ($this->payer)($intent);
         if (!\is_string($payer['email'] ?? null) || filter_var($payer['email'], FILTER_VALIDATE_EMAIL) === false
             || !\is_string($payer['callback_url'] ?? null) || !str_starts_with($payer['callback_url'], 'https://')) {
             throw new SiloKitException(ErrorCode::ValidationFailed, 'A Paystack checkout needs the payer\'s email and an HTTPS return page.');
@@ -147,7 +211,7 @@ final class PaystackAdapter implements ProviderAdapter, MoneyOutAdapter, Redirec
         $answer = $this->call($account, 'POST', '/transaction/initialize', [
             'amount' => $amount->minor, 'currency' => 'ZAR', 'reference' => $reference, 'email' => $payer['email'],
             'callback_url' => $payer['callback_url'], 'metadata' => ['silokit_provider_account_id' => $account, 'payment_intent_id' => $reference],
-        ]);
+        ] + $split);
         $url = $answer === null || !self::ok($answer) ? null : ($answer->json()['data']['authorization_url'] ?? null);
         if (!\is_string($url)) {
             // Unknown or refused: the intent's reference is ours, so collectionStatus() settles which.

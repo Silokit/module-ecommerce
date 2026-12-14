@@ -2,6 +2,23 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Collections split at the provider (D56, contracts `payment` 0.3.0; Rankini's gap G16).**
+  - New `Payment\SplitCollections`, the engine for the contracts port: payee accounts, split intents with
+    receivable netting, verify with the `split.custody` journal, held shares released by API, refunds with
+    an allocation, and receivables (overdue blocks payouts; write-off to `loss`).
+  - New `SplitAdapter` and `PayeeAccountResult`. The test provider and Paystack implement them; the test
+    provider takes an optional state file.
+  - `PaymentIntents` hands split intents to the engine, and intents carry `provider_fee`, `service_ref` and
+    `split`.
+  - `Payouts` refuses `RECEIVABLE_OVERDUE`.
+  - `EcommerceModule` exposes `$splits` and has two new settings, `receivable_grace_days` and
+    `test_provider_state`.
+  - Silo migration 0014 adds payee accounts, shares, receivables, nettings and split refunds.
+  - Migration 0001 is edited before release (D57, the D49 pattern): account purposes are now a lookup table.
+- Contracts pinned at `c3d1b5f`. Escrows, legs and products now carry the newer contract fields at the
+  values this module supports: `service` null, `provider_fee_policy_id` null, provider fees 0,
+  `pricing_mode` fixed.
+
 - **Paystack adapter, test mode (adoption track T2.1; written, not yet built):** `Payment\Paystack\PaystackAdapter`
   with the money-out half of the approved port (`MoneyOutAdapter`, `ProviderOutcome`, `MoneyOutStatus`,
   `DestinationCheck`, `PayoutDestination`, `MoneyOutEvent`), `RedirectCheckout` + `CheckoutSession`, and

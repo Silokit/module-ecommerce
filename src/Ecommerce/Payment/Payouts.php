@@ -49,6 +49,8 @@ final class Payouts
         private readonly FreezeCheck $freezes,
         private readonly RecoveryPause $recovery,
         private readonly Clock $clock,
+        /** D56 rule receivable.overdue: an overdue receivable on the wallet's owner stops their payouts. */
+        private readonly ?SplitCollections $receivables = null,
     ) {
     }
 
@@ -92,6 +94,9 @@ final class Payouts
             throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'Funds are not reconciled: the latest reconciliation runs must all have passed.');
         }
         FreezeGuard::assertNotFrozen($this->freezes, $actor, FreezeScope::Account, $wallet['owner_persona_id']);
+        if ($wallet['owner_persona_id'] !== null && $this->receivables?->payoutsBlocked($tx, Id::of(IdType::Persona, $wallet['owner_persona_id'])) === true) {
+            throw new SiloKitException(ErrorCode::ReceivableOverdue, 'An overdue receivable stops payouts until it is paid.');
+        }
 
         $payoutId = Id::generate(IdType::Payout)->value;
         $tx->connection()->prepare('INSERT INTO ecommerce_payouts (payout_id, wallet_id, amount_minor, currency, destination_ref, evidence_id, evidence, idempotency_key_hash)

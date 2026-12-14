@@ -299,6 +299,8 @@ final class EscrowState
             'funded' => $this->a['funded'], 'held' => $this->a['held'], 'released' => $this->a['released'], 'refunded' => $this->a['refunded'],
             'fee_allocated' => $this->a['fee_allocated'], 'reversed' => $this->a['reversed'], 'blocked' => $this->a['blocked'],
             'pending_release' => $pending('release'), 'pending_refund' => $pending('refund'), 'shortfall' => $this->a['shortfall'],
+            // Provider fees (rules provider-fee.*) are not read here yet: the test provider takes none.
+            'provider_fee' => 0, 'provider_fee_allocated' => 0, 'provider_fee_unreturned' => 0,
         ]);
     }
 

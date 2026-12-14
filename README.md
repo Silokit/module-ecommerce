@@ -9,7 +9,7 @@ build time only on [`silokit/module-core-contracts`](https://github.com/Silokit/
 Class `mandatory_when_money_enabled`: Core refuses to enable money without it.
 
 **Status:** 0.1.0-dev, conforming to [Silokit/contracts](https://github.com/Silokit/contracts)
-**0.2.0** (pinned in `contracts.lock.json`). **No real money**: there are no provider adapters, and
+**0.2.0** (pinned in `contracts.lock.json`, at a commit with `payment` 0.3.0 for split collections). **No real money**: there are no provider adapters, and
 live payments stay technically blocked (§19). Not production software.
 
 ## Built so far: the Ledger (spec 6.2, 6.3, 6.8, 6.10.1)
@@ -234,6 +234,50 @@ evidence used once, Ledger.
   answers). Only the two parties dispute.
 - **All or nothing.** A refused release (a freeze, Policy) rolls the approval back with it. A retried
   approval or refund with the same key returns the same leg.
+
+## Built so far: collections split at the provider (D56, contracts `payment` 0.3.0)
+
+`Payment\SplitCollections` implements `module-core-contracts`' `Payment\SplitCollections`. It is for
+applications whose provider splits each payment, so the platform never holds the seller's money (Rankini's
+agent model). Only the application's **operator** service principal drives it.
+- **Payee accounts** (`createPayeeAccount`). Each is made through the adapter: a Paystack subaccount, the
+  test provider's code. Only the provider's code and a masked display are stored, never an account number.
+  Shares go only to `verified` accounts (`PAYEE_ACCOUNT_REQUIRED`).
+- **Split intents** (`createIntent`, `startCollection`, `verify`). The intent is for the application's own
+  `service_ref`, with an amount and a plan that only the operator sends. The plan is checked by
+  `SplitRule::plan`. The payees' open receivables are netted, oldest due first, and the plan as asked is kept
+  beside the plan as collected. The collection is confirmed only by the provider's API. Intents share
+  `ecommerce_payment_intents` with escrow intents (`escrow_id` is null), and `PaymentIntents` and webhooks
+  hand them to this engine.
+- **The journal** (rule `split.custody`). Debit `custody` with the platform share and `agent_clearing` with
+  the shares. Credit one `payee_share` per payee, each netted `payee_receivable`, and the rest to revenue
+  (`split_revenue:<cur>`). A share the provider settles clears `payee_share` against `agent_clearing`.
+- **Shares** (machine `split-share.v1`). A share starts `held` only if it asks to and the provider holds and
+  releases by API; otherwise `settling`. `release` is recorded before the provider is called, and an
+  unknown outcome stays `releasing` and is never sent again. `refreshShares` reads the provider and
+  applies what it says (settled, or a release that never happened).
+- **Refunds** (`refund`, `refreshRefund`). Each refund has an allocation and never exceeds what was paid. A
+  held part is reversed at the provider. A settled part is paid from the platform's balance (Dr
+  `payee_receivable`, Cr `custody`) and opens a `refund_after_settlement` receivable on the payee.
+- **Receivables** (`openReceivable`, `receivables`, `writeOff`). They are idempotent and journaled. They
+  are collected by netting when the next collection verifies. An overdue one (past `due_at` plus the
+  module setting `receivable_grace_days`, default 7) blocks the payee's payouts (`RECEIVABLE_OVERDUE`, also
+  enforced by `Payouts`). A write-off moves what is left to `loss`. It is refused while an open collection
+  still nets the receivable.
+- **The database keeps it** (silo migration 0014). An intent pays exactly one of an escrow or a service.
+  Shares never exceed their intent and follow the machine. A receivable is never collected beyond its
+  amount. Refunds never exceed what was paid. Account purposes are a lookup table (migration 0001, D57),
+  so new purposes are rows, not a widened CHECK.
+- **Adapters.** The test provider holds and releases by API, up to 5 payees, and a state file keeps its
+  "API" between requests (`test_provider_state`, development only). Paystack takes one subaccount per
+  collection (`subaccount`, `transaction_charge`, `bearer`), creates subaccounts with `POST /subaccount`,
+  and cannot hold (`hold_and_release: none`). This is unit-tested on recorded answers and not yet confirmed
+  in Paystack's test mode.
+
+Not yet: the reconciler's `split` run (it checks each share's account against its state and the provider),
+reading Paystack settlements to settle its shares, and a Silo setting for the grace days (a module setting
+today). Tests: `SplitCollectionsPgTest` (Example A held and released, unknown releases, refunds before
+and after release, netting, overdue and write-off, refusals).
 
 ## Gate 2 proof tests (contracts `conformance/proof-tests.yaml`)
 

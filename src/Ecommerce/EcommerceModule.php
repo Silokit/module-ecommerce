@@ -19,6 +19,7 @@ use SiloKit\Ecommerce\Ledger\Ledger;
 use SiloKit\Ecommerce\Order\Orders;
 use SiloKit\Ecommerce\Payment\PaymentIntents;
 use SiloKit\Ecommerce\Payment\Payouts;
+use SiloKit\Ecommerce\Payment\SplitCollections;
 use SiloKit\Ecommerce\Payment\TestProvider;
 use SiloKit\Ecommerce\Payment\WebhookSecrets;
 use SiloKit\Ecommerce\Payment\Webhooks;
@@ -31,7 +32,8 @@ use SiloKit\Ecommerce\Wallet\Wallets;
  * and Sniffer Dog signals. Only the test payment provider is available: real money is blocked (§19).
  *
  * Runtime configuration: `webhook_secrets` (secret reference => secret, from the environment or a
- * vault; never silokit.yaml).
+ * vault; never silokit.yaml); `receivable_grace_days` (D56, default 7); `test_provider_state` (development only: a
+ * file the test provider keeps its collections in, so a web app's checkout can be paid on a page of its own).
  */
 final class EcommerceModule implements Provider, Extension
 {
@@ -48,6 +50,7 @@ final class EcommerceModule implements Provider, Extension
         public readonly Shortfalls $shortfalls,
         public readonly GigEscrows $gigEscrows,
         public readonly TestProvider $testProvider,
+        public readonly SplitCollections $splits,
         private readonly Clock $clock,
     ) {
     }
@@ -74,8 +77,11 @@ final class EcommerceModule implements Provider, Extension
         $fees = new Fees($ledger, $wallets, $auth, $clock);
         $escrows = new Escrows($ledger, $wallets, $auth, $freezes, $clock, $fees);
         $orders = new Orders($escrows, $auth, $clock, $signals);
-        $test = new TestProvider();
-        $payments = new PaymentIntents([TestProvider::NAME => $test], $escrows, $auth, $clock, $orders);
+        $config = $services->config();
+        $test = new TestProvider(\is_string($config['test_provider_state'] ?? null) ? $config['test_provider_state'] : null);
+        $splits = new SplitCollections([TestProvider::NAME => $test], $services->work(), $ledger, $auth, $freezes, $clock,
+            (int) ($config['receivable_grace_days'] ?? SplitCollections::DEFAULT_GRACE_DAYS));
+        $payments = new PaymentIntents([TestProvider::NAME => $test], $escrows, $auth, $clock, $orders, $splits);
         $webhooks = new Webhooks($payments, new class (\is_array($secrets) ? $secrets : []) implements WebhookSecrets {
             /** @param array<string, string> $secrets */
             public function __construct(private readonly array $secrets)
@@ -87,10 +93,10 @@ final class EcommerceModule implements Provider, Extension
                 return $this->secrets[$secretRef] ?? throw new SiloKitException(ErrorCode::WebhookRejected, 'Unknown webhook secret reference.');
             }
         }, $clock, $signals);
-        $payouts = new Payouts($ledger, $wallets, $auth, $freezes, $services->recoveryPause(), $clock);
+        $payouts = new Payouts($ledger, $wallets, $auth, $freezes, $services->recoveryPause(), $clock, $splits);
 
         return new self($services->work(), $ledger, $wallets, $fees, $escrows, $orders, $payments, $webhooks, $payouts,
-            new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $clock);
+            new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $splits, $clock);
     }
 
     /** Reconciliation, acting in each Silo as the context $contextFor gives (a finance service principal or persona). */

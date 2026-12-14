@@ -37,7 +37,14 @@ final class PaymentIntents
         private readonly Authorization $authorization,
         private readonly Clock $clock,
         private readonly ?FundingListener $listener = null,
+        private ?SplitCollections $split = null,
     ) {
+    }
+
+    /** Split intents (D56) share this table and its webhooks; their collection is applied by the split engine. */
+    public function withSplitCollections(SplitCollections $split): void
+    {
+        $this->split = $split;
     }
 
     /** @return array<string, mixed> contracts payment/intent */
@@ -119,6 +126,9 @@ final class PaymentIntents
     public function verify(SiloWork $work, SiloContext $actor, Id $intentId): array
     {
         $row = $work->run($actor, fn (WorkTransaction $tx): array => $this->row($tx, $intentId, false));
+        if ($row['escrow_id'] === null) {
+            return $this->splitEngine()->verify($actor, $intentId);
+        }
         if ($row['provider_reference'] === null) {
             throw new SiloKitException(ErrorCode::InvalidTransition, 'The collection has not been submitted to the provider.');
         }
@@ -131,6 +141,9 @@ final class PaymentIntents
     public function apply(WorkTransaction $tx, SiloContext $actor, Id $intentId, ProviderStatus $status): array
     {
         $row = $this->row($tx, $intentId, true);
+        if ($row['escrow_id'] === null) {
+            return $this->splitEngine()->apply($tx, $actor, $intentId, $status);
+        }
         if ($status->providerAccountId !== $row['provider_account_id'] || $status->providerReference !== $row['provider_reference']) {
             throw new SiloKitException(ErrorCode::EvidenceInsufficient, 'The provider answered for another account or collection.');
         }
@@ -184,12 +197,21 @@ final class PaymentIntents
     public function intent(WorkTransaction $tx, Id $intentId): array
     {
         $r = $this->row($tx, $intentId, false);
+        if ($r['escrow_id'] === null) {
+            return $this->splitEngine()->intent($tx, $intentId);
+        }
 
         return ['payment_intent_id' => $r['payment_intent_id'], 'silo_id' => $r['silo_id'], 'order_id' => $r['order_id'], 'escrow_id' => $r['escrow_id'],
             'amount' => ['amount' => $r['amount_minor'], 'currency' => $r['currency']], 'provider' => $r['provider'], 'provider_account_id' => $r['provider_account_id'],
             'mode' => $r['mode'], 'status' => $r['status'], 'settlement_status' => $r['settlement_status'],
             'created_at' => Timestamp::fromDateTime(new \DateTimeImmutable($r['created_at']))->toString(),
-            'expires_at' => $r['expires_at'] === null ? null : Timestamp::fromDateTime(new \DateTimeImmutable($r['expires_at']))->toString()];
+            'expires_at' => $r['expires_at'] === null ? null : Timestamp::fromDateTime(new \DateTimeImmutable($r['expires_at']))->toString(),
+            'provider_fee' => null, 'service_ref' => null, 'split' => null];
+    }
+
+    private function splitEngine(): SplitCollections
+    {
+        return $this->split ?? throw ContractViolation::validation('This intent is a split collection, and split collections are not set up.');
     }
 
     /** @return array<string, mixed> */
