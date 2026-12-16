@@ -2,6 +2,16 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Platform-only collections (D59, contracts `payment` 0.5.0, pinned at `c6bd0aa`).**
+  - `SplitCollections::createIntent` takes an empty plan: the whole amount is the platform share, collected
+    through the provider's plain checkout, recorded Dr `custody`, Cr revenue, refunded from the platform share.
+  - A provider that cannot split may take a platform-only collection (only a plan with shares needs a
+    `SplitAdapter`); a refund needs an adapter that refunds (`SplitAdapter` or `MoneyOutAdapter`) and is
+    refused before anything is recorded otherwise. `refreshShares` of an intent with no shares calls nothing.
+  - PostgreSQL tests: a platform-only collection beside a payee's open receivable (nothing netted), its refund,
+    the idempotency key; a collect-only provider (`Tests\Doubles\PlainProvider`) taking it, refusing shares
+    and refunds. 136/136 on PostgreSQL 16.
+
 - **Supplier payouts by a service principal (D58, contracts `payment` 0.4.0, pinned at `9bbcbc8`).**
   - New `Payment\SupplierPayouts`, the engine for the contracts port: `request`, `requestMany`, `send`,
     `refresh`, `payout`, `forBasis`. Basis-once, netting, the platform funds check and the Ledger journals

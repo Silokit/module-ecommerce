@@ -24,11 +24,13 @@ use SiloKit\Ecommerce\Ledger\Ledger;
 use SiloKit\Ecommerce\Payment\SplitCollections;
 use SiloKit\Ecommerce\Payment\TestProvider;
 use SiloKit\Ecommerce\Tests\Doubles\Fixture;
+use SiloKit\Ecommerce\Tests\Doubles\PlainProvider;
 use SiloKit\Ecommerce\Tests\Doubles\RecordingAuthorization;
 
 /**
  * D56 on real PostgreSQL: collections split at the provider. Example A of Rankini's R3 (R75: vendor R64.40 held,
- * Rankini R10.60), held and released, settled, refunded before and after release, netted, overdue and written off.
+ * Rankini R10.60), held and released, settled, refunded before and after release, netted, overdue and written off; and
+ * a platform-only collection with no shares (D59), on a provider that splits and on one that cannot.
  */
 final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
 {
@@ -207,6 +209,60 @@ final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
         $made = $create([[$vendor, 6440]], key: 'same');
         self::assertSame($made, $create([[$vendor, 6440]], key: 'same'));
         self::assertSame('IDEMPOTENCY_CONFLICT', self::code(fn () => $create([[$vendor, 6000]], key: 'same')));
+    }
+
+    public function testAPlatformOnlyCollectionIsAllThePlatformsAndRefundsFromItsShare(): void
+    {
+        $vendor = $this->payee();
+        self::in($this->op, fn (WorkTransaction $tx) => $this->splits->openReceivable($tx, $this->op, Id::of(IdType::Persona, $vendor['persona_id']), Money::of(300, 'ZAR'),
+            'direct_payment_commission', ServiceRef::of('rankini_direct_payment', 'DP-1'), self::$clock->now, self::key('commission-1')));
+        $intent = $this->paid(10000, []);
+        self::valid($intent, 'payment/intent');
+        self::assertSame(['verified', [], [], '10000', []], [$intent['status'], $intent['split']['shares'], $intent['split']['requested'],
+            $intent['split']['platform_share']['amount'], $intent['split']['netted']]);
+        self::assertSame([], $this->shares($intent));
+        self::assertSame(['open', '0'], [$this->receivables($vendor)[0]['status'], $this->receivables($vendor)[0]['collected']['amount']], 'no payee, nothing netted');
+        self::assertSame(['10000', 'none', '-10300'], [$this->balance('custody:zar'), $this->balance('agent_clearing:zar'), $this->balance('split_revenue:zar')],
+            'custody and revenue only (the receivable credited R3 of it earlier)');
+        $id = Id::of(IdType::PaymentIntent, $intent['payment_intent_id']);
+        self::assertSame([], $this->splits->refreshShares($this->op, $id));
+        $again = fn (array $shares) => self::in($this->op, fn (WorkTransaction $tx) => $this->splits->createIntent($tx, $this->op, ServiceRef::of('rankini_onboarding', 'ONB-2-A1'),
+            Money::of(10000, 'ZAR'), TestProvider::NAME, $this->account, $shares, self::key('fee-same-key')));
+        self::assertSame($again([]), $again([]), 'idempotent');
+        self::assertSame('IDEMPOTENCY_CONFLICT', self::code(fn () => $again([['payee_account_id' => Id::of(IdType::PayeeAccount, $vendor['payee_account_id']),
+            'amount' => Money::of(7000, 'ZAR'), 'hold' => false]])), 'the same key with shares is another intent');
+
+        self::assertSame('VALIDATION_FAILED', self::code(fn () => $this->splits->refund($this->op, $id, Money::of(10000, 'ZAR'), 'other', Money::of(5000, 'ZAR'),
+            ['shr_01JV0000000000000000000001' => Money::of(5000, 'ZAR')], self::key('refund-0'))), 'there is no share to take a part from');
+        $refund = $this->splits->refund($this->op, $id, Money::of(10000, 'ZAR'), 'other', Money::of(10000, 'ZAR'), [], self::key('refund-1'));
+        self::valid($refund, 'payment/refund');
+        self::assertSame('succeeded', $refund['status']);
+        self::assertSame(['0', '-300'], [$this->balance('custody:zar'), $this->balance('split_revenue:zar')]);
+    }
+
+    public function testAProviderThatCannotSplitTakesOnlyPlatformOnlyCollections(): void
+    {
+        $plain = new PlainProvider($this->provider);
+        $splits = new SplitCollections([TestProvider::NAME => $this->provider, PlainProvider::NAME => $plain], self::work(), $this->ledger, new RecordingAuthorization([
+            'CREATE payee_account', 'CREATE payment_intent', 'RECEIVE_WEBHOOK payment_intent', 'REFUND payment_intent']), $this, self::$clock);
+        $vendor = $this->payee();
+        $create = fn (array $shares, string $key) => self::in($this->op, fn (WorkTransaction $tx) => $splits->createIntent($tx, $this->op, ServiceRef::of('rankini_onboarding', 'ONB-1-A1'),
+            Money::of(10000, 'ZAR'), PlainProvider::NAME, $this->account, $shares, self::key($key)));
+        self::assertSame('SPLIT_NOT_SUPPORTED', self::code(fn () => $create([['payee_account_id' => Id::of(IdType::PayeeAccount, $vendor['payee_account_id']),
+            'amount' => Money::of(7000, 'ZAR'), 'hold' => false]], 'plain-split')));
+
+        $intent = $create([], 'plain-fee');
+        self::assertSame($intent, $create([], 'plain-fee'), 'idempotent');
+        $id = Id::of(IdType::PaymentIntent, $intent['payment_intent_id']);
+        $started = $splits->startCollection($this->op, $id, ['email' => 'payer@example.test']);
+        self::assertNull($started['redirect_url'], 'the provider\'s plain collection');
+        $this->provider->pay($started['provider_reference'], Money::of(10000, 'ZAR'), '2026-12-14T10:00:00Z');
+        self::assertSame('verified', $splits->verify($this->op, $id)['status']);
+        self::assertSame('10000', $this->balance('custody:zar'));
+
+        self::assertSame('VALIDATION_FAILED', self::code(fn () => $splits->refund($this->op, $id, Money::of(10000, 'ZAR'), 'other', Money::of(10000, 'ZAR'), [], self::key('plain-refund'))),
+            'a provider that cannot refund is refused before anything is recorded');
+        self::assertSame([], self::in($this->op, fn (WorkTransaction $tx) => $splits->refunds($tx, $id)));
     }
 
     // ---------------------------------------------------------------- helpers

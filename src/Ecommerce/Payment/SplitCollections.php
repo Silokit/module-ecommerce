@@ -141,7 +141,7 @@ final class SplitCollections implements SplitCollectionsPort
     {
         $this->operator($operator);
         self::expect($providerAccountId, IdType::ProviderAccount);
-        $adapter = $this->adapter($provider);
+        $adapter = $this->adapter($provider, $shares !== []);
         $declaration = $adapter->declaration();
         if ($declaration['mode'] !== 'test') {
             throw new SiloKitException(ErrorCode::RealMoneyBlocked, 'Live payments are technically blocked (spec 19).');
@@ -238,12 +238,12 @@ final class SplitCollections implements SplitCollectionsPort
             return [$this->intent($tx, $paymentIntentId), array_map(static fn (array $s): array => ['provider_code' => (string) $s['provider_code'],
                 'amount' => Money::of((int) $s['amount'], $s['currency']), 'hold' => (bool) $s['hold']], $q->fetchAll(\PDO::FETCH_ASSOC))];
         });
-        $adapter = $this->adapter($intent['provider']);
-        if ($shares !== []) {
+        $adapter = $this->adapter($intent['provider'], $shares !== []);
+        if ($adapter instanceof SplitAdapter && $shares !== []) {
             $session = $adapter->splitCheckout($intent, $shares, $payer);
             [$reference, $redirect] = [$session->providerReference, $session->redirectUrl];
         } elseif ($adapter instanceof RedirectCheckout) {
-            $session = $adapter->checkout($intent); // netting took every share: the platform collects it all
+            $session = $adapter->checkout($intent); // no shares (D59), or netting took every share: the platform collects it all
             [$reference, $redirect] = [$session->providerReference, $session->redirectUrl];
         } else {
             [$reference, $redirect] = [$adapter->startCollection($intent), null];
@@ -265,7 +265,7 @@ final class SplitCollections implements SplitCollectionsPort
         if ($row['provider_reference'] === null) {
             throw new SiloKitException(ErrorCode::InvalidTransition, 'The collection has not been submitted to the provider.');
         }
-        $status = $this->adapter($row['provider'])->collectionStatus($row['provider_account_id'], $row['provider_reference']);
+        $status = $this->adapter($row['provider'], false)->collectionStatus($row['provider_account_id'], $row['provider_reference']);
 
         return $this->work->run($actor, fn (WorkTransaction $tx): array => $this->apply($tx, $actor, $paymentIntentId, $status));
     }
@@ -417,6 +417,9 @@ final class SplitCollections implements SplitCollectionsPort
     public function refreshShares(SiloContext $actor, Id $paymentIntentId): array
     {
         [$intent, $rows] = $this->work->run($actor, fn (WorkTransaction $tx): array => [$this->row($tx, $paymentIntentId, false), $this->shareRows($tx, $paymentIntentId, false)]);
+        if ($rows === []) {
+            return [];
+        }
         $adapter = $this->adapter($intent['provider']);
         foreach ($rows as $s) {
             if (!\in_array($s['status'], ['releasing', 'settling'], true)) {
@@ -452,6 +455,7 @@ final class SplitCollections implements SplitCollectionsPort
             if ($intent['split'] === null) {
                 throw ContractViolation::validation('Not a split intent.');
             }
+            $this->refunder($intent['provider']);
             $q = $tx->connection()->prepare('SELECT refund_id FROM ecommerce_split_refunds WHERE operator_principal = :o AND idempotency_key_hash = :h');
             $q->execute(['o' => $operator->principal->id()->value, 'h' => $key->hash()]);
             $existing = $q->fetchColumn();
@@ -481,7 +485,7 @@ final class SplitCollections implements SplitCollectionsPort
             foreach ($this->shareRows($tx, $paymentIntentId, true) as $s) {
                 $shares[$s['share_id']] = ['status' => $s['status'], 'left' => (int) $s['amount_minor'] - ($partsBefore[$s['share_id']] ?? 0)];
             }
-            $declaration = $this->adapter($intent['provider'])->declaration()['split_collection'] ?? ['refund_from_settled_share' => 'not_supported'];
+            $declaration = $this->adapter($intent['provider'], false)->declaration()['split_collection'] ?? ['refund_from_settled_share' => 'not_supported'];
             $kinds = SplitRule::refund($amount->minor, $refundedBefore, (int) $intent['amount_minor'], (int) $split['platform_share']['amount'] - $platformBefore, $shares,
                 ['platform' => $platformPart->minor, 'shares' => array_map(static fn (Money $m): int => $m->minor, $shareParts)], (string) $declaration['refund_from_settled_share']);
             $refundId = Id::generate(IdType::Refund);
@@ -502,7 +506,7 @@ final class SplitCollections implements SplitCollectionsPort
         });
         $refundId = Id::of(IdType::Refund, $send['refund_id']);
         if ($send['send']) {
-            $adapter = $this->adapter($send['provider']);
+            $adapter = $this->refunder($send['provider']);
             $outcome = $adapter->startRefund($send['account'], $send['reference'], $amount, $refundId->value);
             $status = $outcome->outcome === 'accepted' ? $adapter->refundStatus($send['account'], $refundId->value)->status : null;
             $this->work->run($operator, fn (WorkTransaction $tx) => $this->applyRefund($tx, $operator, $refundId, match (true) {
@@ -533,7 +537,7 @@ final class SplitCollections implements SplitCollectionsPort
             return [$r, $this->row($tx, Id::of(IdType::PaymentIntent, $r['payment_intent_id']), false)];
         });
         if (\in_array($r['status'], ['submitted', 'unknown'], true)) {
-            $status = $this->adapter($intent['provider'])->refundStatus($intent['provider_account_id'], $refundId->value)->status;
+            $status = $this->refunder($intent['provider'])->refundStatus($intent['provider_account_id'], $refundId->value)->status;
             $this->work->run($actor, fn (WorkTransaction $tx) => $this->applyRefund($tx, $actor, $refundId, $status, null));
         }
 
@@ -656,7 +660,7 @@ final class SplitCollections implements SplitCollectionsPort
     private function collected(WorkTransaction $tx, SiloContext $actor, array $row, Money $amount): void
     {
         $currency = $amount->currency;
-        $holdAndRelease = (string) ($this->adapter($row['provider'])->declaration()['split_collection']['hold_and_release'] ?? 'none');
+        $holdAndRelease = (string) ($this->adapter($row['provider'], false)->declaration()['split_collection']['hold_and_release'] ?? 'none');
         $debits = [];
         $credits = [];
         $sharesTotal = 0;
@@ -1013,11 +1017,20 @@ final class SplitCollections implements SplitCollectionsPort
     }
 
     /** @return ProviderAdapter&SplitAdapter */
-    private function adapter(string $provider): ProviderAdapter
+    /** The provider's adapter; one that splits when `$split` (D59: a platform-only collection needs none). */
+    private function adapter(string $provider, bool $split = true): ProviderAdapter
     {
         $a = $this->adapters[$provider] ?? throw ContractViolation::validation("No adapter for provider '{$provider}'.");
 
-        return $a instanceof SplitAdapter ? $a : throw new SiloKitException(ErrorCode::SplitNotSupported, "{$provider} cannot split collections.");
+        return !$split || $a instanceof SplitAdapter ? $a : throw new SiloKitException(ErrorCode::SplitNotSupported, "{$provider} cannot split collections.");
+    }
+
+    /** The provider's adapter, which must refund. */
+    private function refunder(string $provider): SplitAdapter|MoneyOutAdapter
+    {
+        $a = $this->adapter($provider, false);
+
+        return $a instanceof SplitAdapter || $a instanceof MoneyOutAdapter ? $a : throw ContractViolation::validation("{$provider} cannot refund through SiloKit.");
     }
 
     /** Rule split.plan: only the application's operator service principal drives split collections. */
