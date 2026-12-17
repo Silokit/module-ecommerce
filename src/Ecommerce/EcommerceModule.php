@@ -106,6 +106,6 @@ final class EcommerceModule implements Provider, Extension
     /** Reconciliation, acting in each Silo as the context $contextFor gives (a finance service principal or persona). */
     public function reconciler(\Closure $contextFor): Reconciler
     {
-        return new Reconciler($this->work, $this->payments, $this->wallets, $contextFor, $this->clock, $this->supplierPayouts);
+        return new Reconciler($this->work, $this->payments, $this->wallets, $contextFor, $this->clock, $this->supplierPayouts, $this->splits);
     }
 }

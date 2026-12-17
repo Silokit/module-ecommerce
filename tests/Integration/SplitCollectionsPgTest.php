@@ -20,7 +20,12 @@ use SiloKit\Contracts\Idempotency\IdempotencyKey;
 use SiloKit\Contracts\Money\Money;
 use SiloKit\Contracts\Security\FreezeCheck;
 use SiloKit\Contracts\Security\FreezeScope;
+use SiloKit\Ecommerce\Escrow\Escrows;
+use SiloKit\Ecommerce\Ledger\JournalCommand;
 use SiloKit\Ecommerce\Ledger\Ledger;
+use SiloKit\Ecommerce\Payment\PaymentIntents;
+use SiloKit\Ecommerce\Reconciliation\Reconciler;
+use SiloKit\Ecommerce\Wallet\Wallets;
 use SiloKit\Ecommerce\Payment\SplitCollections;
 use SiloKit\Ecommerce\Payment\TestProvider;
 use SiloKit\Ecommerce\Tests\Doubles\Fixture;
@@ -83,6 +88,62 @@ final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
         [$settled] = $this->splits->refreshShares($this->op, Id::of(IdType::PaymentIntent, $intent['payment_intent_id']));
         self::assertSame('settled', $settled['status']);
         self::assertSame(['custody' => '1060', 'agent_clearing' => '0', 'revenue' => '-1060', 'share' => '0'], $this->books($vendor), 'the payee was paid at the provider');
+    }
+
+    public function testReconciliationChecksEachShareAgainstTheBooksAndTheProvider(): void
+    {
+        $policy = new RecordingAuthorization([]);
+        $wallets = new Wallets($this->ledger, $this, self::$clock);
+        $reconciler = new Reconciler(self::work(), new PaymentIntents([TestProvider::NAME => $this->provider], new Escrows($this->ledger, $wallets, $policy, $this, self::$clock),
+            $policy, self::$clock), $wallets, fn (SiloId $s): SiloContext => Fixture::context($s->value, ['reconciler']), self::$clock, null, $this->splits);
+        $runs = fn (): array => array_column($reconciler->run(Fixture::context($this->op->siloId->value, ['reconciler'])), null, 'type');
+        [$a, $b] = [$this->payee(), $this->payee('Vendor B')];
+        $first = $this->paid(7500, [[$a, 6440, true]]);
+        $second = $this->paid(2000, [[$b, 1000, false]]);
+        [$held] = $this->shares($first);
+        $settling = $this->shares($second)[0];
+        $found = $runs();
+        self::valid($found['ledger_integrity'], 'payment/reconciliation-run');
+        self::assertSame(['passed', 'passed'], [$found['ledger_integrity']['status'], $found['provider']['status']], json_encode($found, JSON_THROW_ON_ERROR));
+
+        // The provider paid B: the run reads it, the share settles and its books clear.
+        $this->provider->settleShare($this->ref($second), $this->providerCode($b));
+        self::assertSame(['passed', 'passed'], [$runs()['ledger_integrity']['status'], $runs()['provider']['status']]);
+        self::assertSame('settled', $this->shares($second)[0]['status']);
+
+        // A release whose outcome nobody can read stays a discrepancy until it is read.
+        $this->provider->moneyOutOutcome = 'unknown';
+        $this->splits->release($this->op, Id::of(IdType::SplitShare, $held['share_id']), ServiceRef::of('rankini_order', 'ORD-1'), self::key('rel'));
+        $this->provider->unreachable = true;
+        $provider = $runs()['provider'];
+        self::assertSame('failed', $provider['status']);
+        self::assertContains(['reference' => $held['share_id'], 'description' => 'A share\'s release outcome is unknown', 'expected' => ['amount' => '6440', 'currency' => 'ZAR'],
+            'actual' => null], $provider['discrepancies']);
+        $this->provider->unreachable = false;
+        $this->provider->moneyOutOutcome = 'accepted';
+        self::assertSame('passed', $runs()['provider']['status'], 'read again: never released, so held');
+        self::assertSame('held', $this->shares($first)[0]['status']);
+
+        // The provider paid out a share SiloKit still holds.
+        $this->provider->settleShare($this->ref($first), $this->providerCode($a));
+        self::assertSame([$held['share_id'], 'A share is held here, but the provider reports settled'],
+            [$runs()['provider']['discrepancies'][0]['reference'], $runs()['provider']['discrepancies'][0]['description']]);
+
+        // Books that no longer match the shares.
+        $share = $this->account('payee_share:' . strtolower($a['payee_account_id']) . ':zar');
+        self::in($this->op, fn (WorkTransaction $tx) => $this->ledger->post($tx, $this->op, JournalCommand::fromContract(['transaction_ref' => ['type' => 'adjustment', 'id' => 'X-1'],
+            'description' => 'A wrong adjustment', 'reverses_journal_id' => null, 'fx' => null, 'lines' => [
+                ['account_id' => $share, 'direction' => 'debit', 'amount' => ['amount' => '100', 'currency' => 'ZAR']],
+                ['account_id' => $this->account('custody:zar'), 'direction' => 'credit', 'amount' => ['amount' => '100', 'currency' => 'ZAR']]]])));
+        $ledger = $runs()['ledger_integrity'];
+        self::assertSame('failed', $ledger['status']);
+        self::assertSame([['reference' => $share, 'description' => 'A payee share account differs from its open shares',
+            'expected' => ['amount' => '6440', 'currency' => 'ZAR'], 'actual' => ['amount' => '6340', 'currency' => 'ZAR']]], $ledger['discrepancies']);
+    }
+
+    private function account(string $code): string
+    {
+        return (string) self::in($this->op, fn (WorkTransaction $tx) => $tx->connection()->query("SELECT account_id FROM ecommerce_accounts WHERE code = '{$code}'")->fetchColumn());
     }
 
     public function testAShareThatIsNotHeldStartsSettlingAndAReleaseMovesNothing(): void

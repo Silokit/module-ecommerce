@@ -2,6 +2,13 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Split reconciliation (D56 §2.3).** `ledger_integrity` also checks each `payee_share` account against the open part
+  of its shares (held, releasing, settling, reversing) and `agent_clearing` against all of them; `provider` reads
+  releasing and settling shares again and compares every open share with the provider's `shareStatus`. A release
+  whose outcome stays unknown is a discrepancy. Inside those two runs, not a `split` run of its own: the run table's
+  type CHECK cannot be widened (Core's Migrator refuses DROP), as D58 S9 put supplier payouts in `provider`.
+  `EcommerceModule::reconciler()` passes the engine. 137/137 on PostgreSQL 16.
+
 - **Platform-only collections (D59, contracts `payment` 0.5.0, pinned at `c6bd0aa`).**
   - `SplitCollections::createIntent` takes an empty plan: the whole amount is the platform share, collected
     through the provider's plain checkout, recorded Dr `custody`, Cr revenue, refunded from the platform share.

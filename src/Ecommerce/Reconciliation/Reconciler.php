@@ -15,6 +15,7 @@ use SiloKit\Contracts\Money\Money;
 use SiloKit\Contracts\Recovery\FinancialRecovery;
 use SiloKit\Contracts\Time\Clock;
 use SiloKit\Ecommerce\Payment\PaymentIntents;
+use SiloKit\Ecommerce\Payment\SplitCollections;
 use SiloKit\Ecommerce\Payment\SupplierPayouts;
 use SiloKit\Ecommerce\Wallet\Wallets;
 
@@ -25,6 +26,12 @@ use SiloKit\Ecommerce\Wallet\Wallets;
  * (each escrow equals its Ledger accounts and open legs) and provider (each verified collection is
  * confirmed again by the provider's API; unknown outcomes are retried, and any that stay unknown, or a
  * refund leg or payout whose outcome is unknown, are discrepancies). Every run is recorded and audited.
+ *
+ * Collections split at the provider (D56 §2.3, the `split` checks): ledger_integrity also checks each payee's
+ * `payee_share` account against the open part of its shares (held, releasing, settling, reversing) and
+ * `agent_clearing` against all of them; provider also reads each open share again (as refreshShares) and compares
+ * its state with the provider's. They run inside those two runs, not as a run of their own, because the run table's
+ * type CHECK cannot be widened (Core's Migrator refuses DROP), as D58 S9 put supplier payouts in `provider`.
  *
  * As Core's FinancialRecovery, it gates money after a restore: payouts and releases stay off until all
  * pass. Anything that can't be computed counts as failed.
@@ -40,6 +47,8 @@ final class Reconciler implements FinancialRecovery
         private readonly Clock $clock,
         /** D58 S9: supplier payouts are matched against the provider's transfers in the same `provider` run. */
         private readonly ?SupplierPayouts $supplierPayouts = null,
+        /** D56 §2.3: shares are read again from the provider in the `provider` run. */
+        private readonly ?SplitCollections $splits = null,
     ) {
     }
 
@@ -94,7 +103,37 @@ final class Reconciler implements FinancialRecovery
             $out[] = ['reference' => $r['journal_id'], 'description' => "Journal {$r['problem']}", 'expected' => null, 'actual' => null];
         }
 
-        return $out;
+        return [...$out, ...$this->splitBooks($tx)];
+    }
+
+    /**
+     * D56: a payee_share account holds the open part (amount less reversed) of its shares the provider still has;
+     * agent_clearing holds them all, per currency. Settled, reversed and cancelled shares hold nothing.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function splitBooks(WorkTransaction $tx): array
+    {
+        $rows = $tx->connection()->query("WITH open AS (
+                SELECT account_id, currency, sum(amount_minor - reversed_minor) AS minor FROM ecommerce_split_shares
+                WHERE status IN ('held', 'releasing', 'settling', 'reversing') GROUP BY account_id, currency),
+            books AS (
+                SELECT a.account_id, a.purpose, a.currency,
+                    COALESCE(sum(CASE l.direction WHEN 'credit' THEN l.amount_minor ELSE -l.amount_minor END), 0) AS minor
+                FROM ecommerce_accounts a LEFT JOIN ecommerce_journal_lines l ON l.account_id = a.account_id
+                WHERE a.purpose IN ('payee_share', 'agent_clearing') GROUP BY a.account_id, a.purpose, a.currency)
+            SELECT b.account_id, 'A payee share account differs from its open shares' AS problem, b.currency,
+                    COALESCE(o.minor, 0)::text AS expected, b.minor::text AS actual
+                FROM books b LEFT JOIN open o ON o.account_id = b.account_id
+                WHERE b.purpose = 'payee_share' AND b.minor <> COALESCE(o.minor, 0)
+            UNION ALL
+            SELECT b.account_id, 'Agent clearing differs from the open shares', b.currency,
+                    COALESCE((SELECT sum(minor) FROM open WHERE open.currency = b.currency), 0)::text, (-b.minor)::text
+                FROM books b WHERE b.purpose = 'agent_clearing' AND -b.minor <> COALESCE((SELECT sum(minor) FROM open WHERE open.currency = b.currency), 0)
+            ORDER BY 1")->fetchAll(\PDO::FETCH_ASSOC);
+
+        return array_map(static fn (array $r): array => ['reference' => $r['account_id'], 'description' => $r['problem'],
+            'expected' => self::money($r['expected'], $r['currency']), 'actual' => self::money($r['actual'], $r['currency'])], $rows);
     }
 
     /** @return list<array<string, mixed>> */
@@ -173,7 +212,7 @@ final class Reconciler implements FinancialRecovery
                     'expected' => $expected, 'actual' => $status->amount?->toContract()];
             }
         }
-        $out = [...$out, ...$this->supplierPayouts($context)];
+        $out = [...$out, ...$this->supplierPayouts($context), ...$this->splitShares($context)];
         foreach ($legs as $leg) {
             $out[] = ['reference' => $leg, 'description' => str_starts_with($leg, 'pot_') ? 'A payout\'s provider outcome is unknown'
                 : 'A refund leg\'s provider outcome is unknown', 'expected' => null, 'actual' => null];
@@ -215,6 +254,48 @@ final class Reconciler implements FinancialRecovery
             if ($status->status !== 'succeeded' || ($status->amount !== null && !$status->amount->equals($p['sent']))) {
                 $out[] = ['reference' => $p['payout_id'], 'description' => "Paid here, but the provider reports {$status->status}",
                     'expected' => $p['sent']->toContract(), 'actual' => $status->amount?->toContract()];
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * D56: shares the provider still has. Releasing and settling ones are read again first (refreshShares applies what
+     * the provider reports); then each must stand at the provider as it stands here. A release whose outcome is still
+     * unknown, a provider that cannot be asked, or any other answer is a discrepancy.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function splitShares(SiloContext $context): array
+    {
+        if ($this->splits === null) {
+            return [];
+        }
+        $refresh = array_unique(array_column(array_filter($this->work->run($context, fn (WorkTransaction $tx): array => $this->splits->openShares($tx)),
+            static fn (array $s): bool => $s['status'] !== 'held'), 'payment_intent_id'));
+        foreach ($refresh as $intentId) {
+            try {
+                $this->splits->refreshShares($context, Id::of(IdType::PaymentIntent, $intentId));
+            } catch (\Throwable) {
+                // what is left open is compared below
+            }
+        }
+        $out = [];
+        foreach ($this->work->run($context, fn (WorkTransaction $tx): array => $this->splits->openShares($tx)) as $s) {
+            if ($s['status'] === 'releasing') {
+                $out[] = ['reference' => $s['share_id'], 'description' => 'A share\'s release outcome is unknown', 'expected' => $s['amount'], 'actual' => null];
+                continue;
+            }
+            try {
+                $seen = $s['provider_code'] === null ? 'unknown'
+                    : $this->splits->shareAtProvider($s['provider'], $s['provider_account_id'], $s['provider_reference'], $s['provider_code']);
+            } catch (\Throwable) {
+                $out[] = ['reference' => $s['share_id'], 'description' => 'The provider could not be asked', 'expected' => $s['amount'], 'actual' => null];
+                continue;
+            }
+            if ($seen !== $s['status']) {
+                $out[] = ['reference' => $s['share_id'], 'description' => "A share is {$s['status']} here, but the provider reports {$seen}", 'expected' => $s['amount'], 'actual' => null];
             }
         }
 

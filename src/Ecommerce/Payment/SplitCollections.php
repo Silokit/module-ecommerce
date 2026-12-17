@@ -598,6 +598,35 @@ final class SplitCollections implements SplitCollectionsPort
             'status' => $r['status'], 'created_at' => self::ts($r['created_at'])];
     }
 
+    /**
+     * @internal for the Reconciler: shares the provider still has (held, releasing, settling), with what is needed to
+     * ask the provider about them.
+     *
+     * @return list<array{share_id: string, payment_intent_id: string, status: string, provider: string, provider_account_id: string,
+     *     provider_reference: string, provider_code: ?string, amount: array{amount: string, currency: string}}>
+     */
+    public function openShares(WorkTransaction $tx): array
+    {
+        $rows = $tx->connection()->query("SELECT s.share_id, s.payment_intent_id, s.status, i.provider, i.provider_account_id, i.provider_reference,
+                a.provider_code, (s.amount_minor - s.reversed_minor)::text AS open_minor, s.currency
+            FROM ecommerce_split_shares s JOIN ecommerce_payment_intents i ON i.payment_intent_id = s.payment_intent_id
+            JOIN ecommerce_payee_accounts a ON a.payee_account_id = s.payee_account_id
+            WHERE s.status IN ('held', 'releasing', 'settling') ORDER BY s.share_id")->fetchAll(\PDO::FETCH_ASSOC);
+
+        return array_map(static fn (array $r): array => ['share_id' => $r['share_id'], 'payment_intent_id' => $r['payment_intent_id'], 'status' => $r['status'],
+            'provider' => $r['provider'], 'provider_account_id' => $r['provider_account_id'], 'provider_reference' => (string) $r['provider_reference'],
+            'provider_code' => $r['provider_code'], 'amount' => Money::of((int) $r['open_minor'], $r['currency'])->toContract()], $rows);
+    }
+
+    /** @internal for the Reconciler: the provider's word on a share (held, settling, settled, reversed or unknown). */
+    public function shareAtProvider(string $provider, string $providerAccountId, string $collectionReference, string $providerCode): string
+    {
+        $a = $this->adapter($provider);
+        \assert($a instanceof SplitAdapter);
+
+        return $a->shareStatus($providerAccountId, $collectionReference, $providerCode);
+    }
+
     public function payoutsBlocked(WorkTransaction $tx, Id $payeePersonaId): bool
     {
         $q = $tx->connection()->prepare("SELECT due_at FROM ecommerce_receivables WHERE payee_persona_id = :p AND status = 'open'");
