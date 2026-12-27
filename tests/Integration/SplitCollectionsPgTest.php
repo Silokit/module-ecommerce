@@ -146,6 +146,37 @@ final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
         return (string) self::in($this->op, fn (WorkTransaction $tx) => $tx->connection()->query("SELECT account_id FROM ecommerce_accounts WHERE code = '{$code}'")->fetchColumn());
     }
 
+    /** D68: a held share blocks a PERSON erasure; once settled, the payee account is de-identified and closed. */
+    public function testAnUnsettledShareBlocksErasureAndThePayeeAccountIsDeIdentifiedAfter(): void
+    {
+        $vendor = $this->payee();
+        $persona = Id::of(IdType::Persona, $vendor['persona_id']);
+        $finances = new \SiloKit\Ecommerce\Erasure\PersonFinances(self::work());
+        self::assertFalse($finances->hasUnsettledFundsFor($this->op, [$persona]), 'a verified account alone holds no money');
+        $intent = $this->paid(7500, [[$vendor, 6440, true]]);
+        [$share] = $this->shares($intent);
+        self::assertTrue($finances->hasUnsettledFundsFor($this->op, [Id::generate(IdType::Persona), $persona]), 'a held share');
+        self::assertSame(['wallet_minor' => 0, 'open_escrows' => 0, 'unsettled_shares' => 1, 'payouts_in_flight' => 0, 'open_receivables' => 0],
+            self::in($this->op, static fn (WorkTransaction $tx) => $finances->position($tx, $persona->value)));
+        $this->splits->release($this->op, Id::of(IdType::SplitShare, $share['share_id']), ServiceRef::of('rankini_order', 'ORD-1'), self::key('release-e'));
+        $this->provider->settleShare($this->ref($intent), $this->providerCode($vendor));
+        $this->splits->refreshShares($this->op, Id::of(IdType::PaymentIntent, $intent['payment_intent_id']));
+        self::assertFalse($finances->hasUnsettledFundsFor($this->op, [$persona]), 'settled');
+        self::assertFalse($finances->hasOpenDisputesFor($this->op, [$persona]));
+
+        $eraser = new \SiloKit\Ecommerce\Erasure\EcommercePersonEraser();
+        $subject = new \SiloKit\Contracts\Identity\ErasureSubject(Id::generate(IdType::Person), Id::generate(IdType::Tombstone), 'silo', $this->op->siloId,
+            [$persona], 'za-popia-2026');
+        $report = self::in($this->op, static fn (WorkTransaction $tx) => $eraser->erase($tx, $subject))->toContract($subject);
+        self::assertSame([['kind' => 'payee_account', 'erased' => 0, 'de_identified' => 1, 'retained' => 0],
+            ['kind' => 'financial_record', 'erased' => 0, 'de_identified' => 0, 'retained' => 1]], $report['records'], 'the share is kept');
+        $row = self::in($this->op, static fn (WorkTransaction $tx) => $tx->connection()->query("SELECT display, status, provider_code IS NOT NULL AS coded
+            FROM ecommerce_payee_accounts WHERE payee_account_id = '{$vendor['payee_account_id']}'")->fetch(\PDO::FETCH_ASSOC));
+        self::assertSame(['erased', 'closed', true], array_values($row), 'the provider code is kept for reconciliation');
+        $again = self::in($this->op, static fn (WorkTransaction $tx) => $eraser->erase($tx, $subject))->toContract($subject);
+        self::assertSame(0, $again['records'][0]['de_identified'], 'safe to repeat');
+    }
+
     public function testAShareThatIsNotHeldStartsSettlingAndAReleaseMovesNothing(): void
     {
         $vendor = $this->payee();

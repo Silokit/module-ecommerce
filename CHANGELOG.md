@@ -2,6 +2,21 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **PERSON erasure (D68, contracts pinned at `7ddaec7`).** Module 0.2.0, manifest `personal_data: true`.
+  `EcommerceModule` implements `PersonFinancialPosition` through `Erasure\PersonFinances`, which gives the
+  ErasureRules::FUNDS of each PERSONA:
+  - `wallet_minor`, the ledger position of its wallets' available and reserved accounts;
+  - escrows it is party to that are not terminal;
+  - split shares not settled, reversed or cancelled;
+  - withdrawals and supplier payouts in flight;
+  - open receivables.
+
+  It also reports open disputes: those on an escrow a PERSONA is party to, or raised by one.
+
+  It provides `Erasure\EcommercePersonEraser` (Silo scope). A payee account's display becomes `erased` and an open
+  account is closed; the provider codes are kept for reconciliation. Escrows, orders, shares, receivables and supplier
+  payouts are kept and reported as retained. Needs module-core `1ed845f`. 139/139 (PostgreSQL included).
+
 - **Split reconciliation (D56 §2.3).** `ledger_integrity` also checks each `payee_share` account against the open part
   of its shares (held, releasing, settling, reversing) and `agent_clearing` against all of them; `provider` reads
   releasing and settling shares again and compares every open share with the provider's `shareStatus`. A release

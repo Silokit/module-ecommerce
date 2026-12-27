@@ -1,6 +1,6 @@
 {
   "name": "ecommerce",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "class": "mandatory_when_money_enabled",
   "contracts_version": "^0.2",
   "core_constraint": "^0.1",
@@ -102,5 +102,6 @@
     "subscribes": []
   },
   "owner": "silokit-financial",
-  "isolation": "in_process_trusted"
+  "isolation": "in_process_trusted",
+  "personal_data": true
 }

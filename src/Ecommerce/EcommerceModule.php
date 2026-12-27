@@ -4,13 +4,18 @@ declare(strict_types=1);
 
 namespace SiloKit\Ecommerce;
 
+use SiloKit\Contracts\Context\SiloContext;
 use SiloKit\Contracts\Database\SiloWork;
+use SiloKit\Contracts\Identity\PersonFinancialPosition;
+use SiloKit\Contracts\Identity\ProvidesPersonErasers;
 use SiloKit\Contracts\Error\ErrorCode;
 use SiloKit\Contracts\Error\SiloKitException;
 use SiloKit\Contracts\Module\Extension;
 use SiloKit\Contracts\Module\Provider;
 use SiloKit\Contracts\Module\Services;
 use SiloKit\Contracts\Time\Clock;
+use SiloKit\Ecommerce\Erasure\EcommercePersonEraser;
+use SiloKit\Ecommerce\Erasure\PersonFinances;
 use SiloKit\Ecommerce\Escrow\Escrows;
 use SiloKit\Ecommerce\Escrow\GigEscrows;
 use SiloKit\Ecommerce\Escrow\Shortfalls;
@@ -36,7 +41,7 @@ use SiloKit\Ecommerce\Wallet\Wallets;
  * vault; never silokit.yaml); `receivable_grace_days` (D56, default 7); `test_provider_state` (development only: a
  * file the test provider keeps its collections in, so a web app's checkout can be paid on a page of its own).
  */
-final class EcommerceModule implements Provider, Extension
+final class EcommerceModule implements Provider, Extension, PersonFinancialPosition, ProvidesPersonErasers
 {
     private function __construct(
         public readonly SiloWork $work,
@@ -101,6 +106,23 @@ final class EcommerceModule implements Provider, Extension
 
         return new self($services->work(), $ledger, $wallets, $fees, $escrows, $orders, $payments, $webhooks, $payouts,
             new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $splits, $supplierPayouts, $clock);
+    }
+
+    /** D68: an erasure is refused while a PERSONA holds money, a payout is in flight or an escrow is open. */
+    public function hasUnsettledFundsFor(SiloContext $silo, array $personaIds): bool
+    {
+        return (new PersonFinances($this->work))->hasUnsettledFundsFor($silo, $personaIds);
+    }
+
+    /** D68: an erasure is refused while a PERSONA is party to an open dispute. */
+    public function hasOpenDisputesFor(SiloContext $silo, array $personaIds): bool
+    {
+        return (new PersonFinances($this->work))->hasOpenDisputesFor($silo, $personaIds);
+    }
+
+    public function personErasers(): array
+    {
+        return [new EcommercePersonEraser()];
     }
 
     /** Reconciliation, acting in each Silo as the context $contextFor gives (a finance service principal or persona). */

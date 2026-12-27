@@ -128,6 +128,17 @@ final class WalletPgTest extends PgTestCase implements FreezeCheck
         self::assertSame([], $this->tx(fn (WorkTransaction $tx) => $this->wallets->discrepancies($tx)));
     }
 
+    /** D68: money in a wallet, available or reserved, blocks a PERSON erasure (guard no_unsettled_funds). */
+    public function testAWalletWithMoneyBlocksErasure(): void
+    {
+        $finances = new \SiloKit\Ecommerce\Erasure\PersonFinances(self::work());
+        $owner = $this->wallet['owner_persona_id'];
+        $this->reserve(300);
+        self::assertSame(1000, $this->tx(static fn (WorkTransaction $tx) => $finances->position($tx, $owner))['wallet_minor'], '700 available and 300 reserved');
+        self::assertTrue($finances->hasUnsettledFundsFor($this->ctx, [Id::of(IdType::Persona, $owner)]));
+        self::assertFalse($finances->hasUnsettledFundsFor($this->ctx, [Id::generate(IdType::Persona)]));
+    }
+
     public function testNoOverdraftNoWrongCurrencyAndRetriesAreIdempotent(): void
     {
         self::assertSame(ErrorCode::InsufficientFunds, self::code(fn () => $this->reserve(1001)));
