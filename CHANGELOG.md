@@ -2,6 +2,12 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **The test provider gives a page for platform-only collections (D59).** `TestProvider` now implements
+  `RedirectCheckout`, as `PaystackAdapter` does. A collection with no shares gets
+  `TestProvider::CHECKOUT_URL` plus its reference, like a split checkout, instead of no `redirect_url`. Before, an
+  application's development or staging payer had nowhere to pay a platform-only order (Rankini's parcels). No
+  contract change.
+
 - **PERSON erasure (D68, contracts pinned at `7ddaec7`).** Module 0.2.0, manifest `personal_data: true`.
   `EcommerceModule` implements `PersonFinancialPosition` through `Erasure\PersonFinances`, which gives the
   ErasureRules::FUNDS of each PERSONA:

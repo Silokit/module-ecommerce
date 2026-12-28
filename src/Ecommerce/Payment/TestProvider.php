@@ -19,7 +19,7 @@ use SiloKit\Contracts\Money\Money;
  * Payouts (D58): to a payee account's payout code. Accepted payouts answer `$payoutResult` when read; every call is
  * counted in `$payoutCalls`, so tests can see a payout is never sent twice.
  */
-final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
+final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter, RedirectCheckout
 {
     public const NAME = 'silokit_test';
     private const WINDOW = 300;
@@ -136,6 +136,17 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
         return new PayeeAccountResult('verified', 'TEST_SUB_' . strtoupper(bin2hex(random_bytes(6))), $display, 'TEST_RCP_' . strtoupper(bin2hex(random_bytes(6))));
     }
 
+    /** The test checkout page's address for a collection: nobody serves it; an application stands its own test page in. */
+    public const CHECKOUT_URL = 'https://checkout.test.silokit.invalid/';
+
+    /** A collection with no shares (D59) gets a checkout page too, as Paystack's does: the payer has somewhere to pay. */
+    public function checkout(array $intent): CheckoutSession
+    {
+        $reference = $this->startCollection($intent);
+
+        return new CheckoutSession($reference, self::CHECKOUT_URL . $reference);
+    }
+
     public function splitCheckout(array $intent, array $shares, array $payer): CheckoutSession
     {
         $reference = $this->startCollection($intent);
@@ -146,7 +157,7 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
         }
         $this->save();
 
-        return new CheckoutSession($reference, 'https://checkout.test.silokit.invalid/' . $reference);
+        return new CheckoutSession($reference, self::CHECKOUT_URL . $reference);
     }
 
     public function releaseShare(string $providerAccountId, string $collectionReference, string $providerCode, Money $amount, string $shareReference): ProviderOutcome

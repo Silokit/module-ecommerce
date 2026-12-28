@@ -318,6 +318,10 @@ final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
             'custody and revenue only (the receivable credited R3 of it earlier)');
         $id = Id::of(IdType::PaymentIntent, $intent['payment_intent_id']);
         self::assertSame([], $this->splits->refreshShares($this->op, $id));
+        $fee = self::in($this->op, fn (WorkTransaction $tx) => $this->splits->createIntent($tx, $this->op, ServiceRef::of('rankini_onboarding', 'ONB-3-A1'),
+            Money::of(10000, 'ZAR'), TestProvider::NAME, $this->account, [], self::key('fee-page')));
+        $page = $this->splits->startCollection($this->op, Id::of(IdType::PaymentIntent, $fee['payment_intent_id']), ['email' => 'payer@example.test']);
+        self::assertSame(TestProvider::CHECKOUT_URL . $page['provider_reference'], $page['redirect_url'], 'no shares, and still a page to pay on, as Paystack gives');
         $again = fn (array $shares) => self::in($this->op, fn (WorkTransaction $tx) => $this->splits->createIntent($tx, $this->op, ServiceRef::of('rankini_onboarding', 'ONB-2-A1'),
             Money::of(10000, 'ZAR'), TestProvider::NAME, $this->account, $shares, self::key('fee-same-key')));
         self::assertSame($again([]), $again([]), 'idempotent');
