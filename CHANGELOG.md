@@ -2,6 +2,11 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Payer accounts counted for an application's Admins (D75 amendment §5).** Module 0.4.0; the
+  `ecommerce.payer_accounts` capability 0.2.0. `PayerAccounts::counts()` gives a service principal the Silo's payer
+  accounts counted by provider and status, nothing more (Policy `COUNT` on `payer_account`, not sensitive). A person
+  or an agent is refused. 142/142 on PostgreSQL 16.
+
 - **Linked payer accounts (D75, amendment v12.1.40, contracts `325ea72`, `payment` 0.6.0).** Module 0.3.0.
   - Migration 0016: `ecommerce_payer_accounts` (payer-account.v1, one linked account per PERSONA and provider, the
     provider's reference kept only while linked), and an intent's `payer_account_id`, fixed once made.

@@ -31,7 +31,8 @@ use SiloKit\Contracts\Time\Timestamp;
  * returned and is cleared on unlinking. Nothing here stores or books a balance, tops up or cashes out (P3, P6).
  *
  * Only the PERSON acts on their own PERSONA's accounts, never an agent or a service (P2, D73 AG5); Policy decides
- * CREATE, READ and UPDATE on `payer_account`, all sensitive. Provider calls happen outside any transaction.
+ * CREATE, READ and UPDATE on `payer_account`, all sensitive. A service may only count them, by provider and status
+ * (COUNT, §5). Provider calls happen outside any transaction.
  */
 final class PayerAccounts implements PayerAccountsPort
 {
@@ -175,6 +176,21 @@ final class PayerAccounts implements PayerAccountsPort
         }
 
         return $doc;
+    }
+
+    public function counts(SiloContext $operator): array
+    {
+        if (!$operator->principal->isService() || $operator->delegation !== null) {
+            throw new SiloKitException(ErrorCode::PolicyDenied, 'Only a service counts payer accounts.');
+        }
+
+        return $this->work->run($operator, function (WorkTransaction $tx) use ($operator): array {
+            $this->authorization->authorize(new PolicyRequest($operator, 'COUNT', 'payer_account', null, []));
+            $rows = $tx->connection()->query('SELECT provider, status, count(*) AS n FROM ecommerce_payer_accounts GROUP BY provider, status ORDER BY provider, status')
+                ->fetchAll(\PDO::FETCH_ASSOC);
+
+            return array_map(static fn (array $r): array => ['provider' => (string) $r['provider'], 'status' => (string) $r['status'], 'count' => (int) $r['n']], $rows);
+        });
     }
 
     public function options(string $provider): ?array

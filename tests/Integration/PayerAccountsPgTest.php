@@ -54,7 +54,7 @@ final class PayerAccountsPgTest extends PgTestCase implements FreezeCheck
     {
         self::$clock->now = new \DateTimeImmutable('2026-12-29T10:00:00Z');
         $this->provider = new TestProvider();
-        $policy = new RecordingAuthorization(['CREATE payer_account', 'READ payer_account', 'UPDATE payer_account', 'CREATE payee_account',
+        $policy = new RecordingAuthorization(['CREATE payer_account', 'READ payer_account', 'UPDATE payer_account', 'COUNT payer_account', 'CREATE payee_account',
             'CREATE payment_intent', 'RECEIVE_WEBHOOK payment_intent', 'REFUND payment_intent', 'RELEASE split_share']);
         $this->payers = new PayerAccounts([TestProvider::NAME => $this->provider], self::work(), $policy, $this, self::$clock);
         $this->splits = new SplitCollections([TestProvider::NAME => $this->provider], self::work(), new Ledger(self::$clock), $policy, $this, self::$clock,
@@ -143,6 +143,12 @@ final class PayerAccountsPgTest extends PgTestCase implements FreezeCheck
         $this->provider->unreachable = true;
         self::assertSame('PROVIDER_OUTCOME_UNKNOWN', self::code(fn () => $this->payers->balance($me, $id)));
         $this->provider->unreachable = false;
+
+        // §5: the operator counts them by provider and status, nothing more; a person may not.
+        $counts = $this->payers->counts($this->op);
+        self::assertSame([['provider' => TestProvider::NAME, 'status' => 'linked', 'count' => 1], ['provider' => TestProvider::NAME, 'status' => 'refused', 'count' => 1],
+            ['provider' => TestProvider::NAME, 'status' => 'unlinked', 'count' => 1]], $counts);
+        self::assertSame('POLICY_DENIED', self::code(fn () => $this->payers->counts($me)), 'a person');
     }
 
     public function testErasureUnlinks(): void
