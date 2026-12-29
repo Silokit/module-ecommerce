@@ -169,6 +169,7 @@ final class SplitCollectionsPgTest extends PgTestCase implements FreezeCheck
             [$persona], 'za-popia-2026');
         $report = self::in($this->op, static fn (WorkTransaction $tx) => $eraser->erase($tx, $subject))->toContract($subject);
         self::assertSame([['kind' => 'payee_account', 'erased' => 0, 'de_identified' => 1, 'retained' => 0],
+            ['kind' => 'payer_account', 'erased' => 0, 'de_identified' => 0, 'retained' => 0],
             ['kind' => 'financial_record', 'erased' => 0, 'de_identified' => 0, 'retained' => 1]], $report['records'], 'the share is kept');
         $row = self::in($this->op, static fn (WorkTransaction $tx) => $tx->connection()->query("SELECT display, status, provider_code IS NOT NULL AS coded
             FROM ecommerce_payee_accounts WHERE payee_account_id = '{$vendor['payee_account_id']}'")->fetch(\PDO::FETCH_ASSOC));

@@ -22,6 +22,7 @@ use SiloKit\Ecommerce\Escrow\Shortfalls;
 use SiloKit\Ecommerce\Fee\Fees;
 use SiloKit\Ecommerce\Ledger\Ledger;
 use SiloKit\Ecommerce\Order\Orders;
+use SiloKit\Ecommerce\Payment\PayerAccounts;
 use SiloKit\Ecommerce\Payment\PaymentIntents;
 use SiloKit\Ecommerce\Payment\Payouts;
 use SiloKit\Ecommerce\Payment\SplitCollections;
@@ -59,6 +60,8 @@ final class EcommerceModule implements Provider, Extension, PersonFinancialPosit
         public readonly SplitCollections $splits,
         public readonly SupplierPayouts $supplierPayouts,
         private readonly Clock $clock,
+        /** D75: a PERSONA's linked accounts at a provider; the money and the balance stay there. */
+        public readonly PayerAccounts $payers,
     ) {
     }
 
@@ -86,8 +89,9 @@ final class EcommerceModule implements Provider, Extension, PersonFinancialPosit
         $orders = new Orders($escrows, $auth, $clock, $signals);
         $config = $services->config();
         $test = new TestProvider(\is_string($config['test_provider_state'] ?? null) ? $config['test_provider_state'] : null);
+        $payers = new PayerAccounts([TestProvider::NAME => $test], $services->work(), $auth, $freezes, $clock);
         $splits = new SplitCollections([TestProvider::NAME => $test], $services->work(), $ledger, $auth, $freezes, $clock,
-            (int) ($config['receivable_grace_days'] ?? SplitCollections::DEFAULT_GRACE_DAYS));
+            (int) ($config['receivable_grace_days'] ?? SplitCollections::DEFAULT_GRACE_DAYS), $payers);
         $payments = new PaymentIntents([TestProvider::NAME => $test], $escrows, $auth, $clock, $orders, $splits);
         $webhooks = new Webhooks($payments, new class (\is_array($secrets) ? $secrets : []) implements WebhookSecrets {
             /** @param array<string, string> $secrets */
@@ -105,7 +109,7 @@ final class EcommerceModule implements Provider, Extension, PersonFinancialPosit
             $splits, $payouts);
 
         return new self($services->work(), $ledger, $wallets, $fees, $escrows, $orders, $payments, $webhooks, $payouts,
-            new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $splits, $supplierPayouts, $clock);
+            new Shortfalls($ledger, $wallets, $auth), new GigEscrows($escrows, $payments, $auth, $clock), $test, $splits, $supplierPayouts, $clock, $payers);
     }
 
     /** D68: an erasure is refused while a PERSONA holds money, a payout is in flight or an escrow is open. */

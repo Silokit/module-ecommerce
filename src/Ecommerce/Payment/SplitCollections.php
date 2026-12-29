@@ -62,6 +62,8 @@ final class SplitCollections implements SplitCollectionsPort
         private readonly FreezeCheck $freezes,
         private readonly Clock $clock,
         private readonly int $graceDays = self::DEFAULT_GRACE_DAYS,
+        /** D75: linked payer accounts an intent may be collected from; null: none. */
+        private readonly ?PayerAccounts $payers = null,
     ) {
     }
 
@@ -137,9 +139,12 @@ final class SplitCollections implements SplitCollectionsPort
     // ---------------------------------------------------------------- intents
 
     public function createIntent(WorkTransaction $tx, SiloContext $operator, ServiceRef $service, Money $amount, string $provider, Id $providerAccountId,
-        array $shares, IdempotencyKey $key): array
+        array $shares, IdempotencyKey $key, ?Id $payerAccountId = null): array
     {
         $this->operator($operator);
+        if ($payerAccountId !== null && $this->payers === null) {
+            throw ContractViolation::validation('No payer accounts are configured.');
+        }
         self::expect($providerAccountId, IdType::ProviderAccount);
         $adapter = $this->adapter($provider, $shares !== []);
         $declaration = $adapter->declaration();
@@ -169,7 +174,8 @@ final class SplitCollections implements SplitCollectionsPort
         if ($existing !== false) {
             $intent = $this->intent($tx, Id::of(IdType::PaymentIntent, (string) $existing));
             $same = $intent['service_ref'] === $service->toContract() && $intent['amount'] === $amount->toContract() && $intent['provider'] === $provider
-                && $intent['provider_account_id'] === $providerAccountId->value && $intent['split']['requested'] === self::planShares($requested, $amount->currency);
+                && $intent['provider_account_id'] === $providerAccountId->value && $intent['split']['requested'] === self::planShares($requested, $amount->currency)
+                && $intent['payer_account_id'] === $payerAccountId?->value;
             if (!$same) {
                 throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for another split intent.');
             }
@@ -178,7 +184,13 @@ final class SplitCollections implements SplitCollectionsPort
         }
 
         $this->authorization->authorize(new PolicyRequest($operator, 'CREATE', 'payment_intent', null,
-            ['service_ref' => $service->toContract(), 'split' => true, 'amount' => $amount->toContract()]), sensitive: true);
+            ['service_ref' => $service->toContract(), 'split' => true, 'amount' => $amount->toContract()]
+            + ($payerAccountId === null ? [] : ['payer_account_id' => $payerAccountId->value])), sensitive: true);
+        if ($payerAccountId !== null) {
+            // P4: the account is linked, at this provider and provider account; its PERSONA must not be frozen.
+            $payer = $this->payers->forCollection($tx, $payerAccountId, $provider, $providerAccountId);
+            FreezeGuard::assertNotFrozen($this->freezes, $operator, FreezeScope::Account, $payer['persona_id']);
+        }
         $accounts = $this->accounts($tx, array_column($requested, 'payee_account_id'));
         SplitRule::plan($amount->minor, $requested, $accounts, ($declaration['split_collection'] ?? null) === null ? null
             : $declaration['split_collection'] + ['provider_account_id' => $providerAccountId->value]);
@@ -199,11 +211,11 @@ final class SplitCollections implements SplitCollectionsPort
 
         $id = Id::generate(IdType::PaymentIntent);
         $tx->connection()->prepare('INSERT INTO ecommerce_payment_intents (payment_intent_id, escrow_id, order_id, amount_minor, currency, provider,
-                provider_account_id, mode, service_ref_type, service_ref_id, split, operator_principal, idempotency_key_hash)
-            VALUES (:id, NULL, NULL, :m, :c, :p, :a, \'test\', :st, :si, :sp::jsonb, :o, :h)')
+                provider_account_id, mode, service_ref_type, service_ref_id, split, operator_principal, idempotency_key_hash, payer_account_id)
+            VALUES (:id, NULL, NULL, :m, :c, :p, :a, \'test\', :st, :si, :sp::jsonb, :o, :h, :py)')
             ->execute(['id' => $id->value, 'm' => (string) $amount->minor, 'c' => $amount->currency->code, 'p' => $provider, 'a' => $providerAccountId->value,
                 'st' => $service->refType, 'si' => $service->refId, 'sp' => json_encode($split, JSON_THROW_ON_ERROR), 'o' => $operator->principal->id()->value,
-                'h' => $key->hash()]);
+                'h' => $key->hash(), 'py' => $payerAccountId?->value]);
         $insert = $tx->connection()->prepare('INSERT INTO ecommerce_split_shares (share_id, payment_intent_id, payee_account_id, payee_persona_id, amount_minor, currency, hold)
             VALUES (:s, :i, :a, :p, :m, :c, :h)');
         foreach ($net['shares'] as $s) {
@@ -215,7 +227,8 @@ final class SplitCollections implements SplitCollectionsPort
             $netting->execute(['r' => $n['receivable_id'], 'i' => $id->value, 'a' => $n['payee_account_id'], 'm' => (string) $n['amount']]);
         }
         $tx->audit()->record($operator, 'CREATE', 'payment_intent', $id->value, AuditResult::Success, null, null,
-            ['service_ref' => $service->toContract(), 'amount' => $amount->toContract(), 'provider' => $provider, 'split' => $split]);
+            ['service_ref' => $service->toContract(), 'amount' => $amount->toContract(), 'provider' => $provider, 'split' => $split]
+            + ($payerAccountId === null ? [] : ['payer_account_id' => $payerAccountId->value]));
 
         return $this->intent($tx, $id);
     }
@@ -223,7 +236,7 @@ final class SplitCollections implements SplitCollectionsPort
     public function startCollection(SiloContext $operator, Id $paymentIntentId, array $payer): array
     {
         $this->operator($operator);
-        [$intent, $shares] = $this->work->run($operator, function (WorkTransaction $tx) use ($operator, $paymentIntentId): array {
+        [$intent, $shares, $payerRef] = $this->work->run($operator, function (WorkTransaction $tx) use ($operator, $paymentIntentId): array {
             $row = $this->row($tx, $paymentIntentId, false);
             if ($row['operator_principal'] !== $operator->principal->id()->value) {
                 throw new SiloKitException(ErrorCode::PolicyDenied, 'Only the operator that created a split intent starts its collection.');
@@ -235,11 +248,22 @@ final class SplitCollections implements SplitCollectionsPort
                 JOIN ecommerce_payee_accounts a ON a.payee_account_id = s.payee_account_id WHERE s.payment_intent_id = :i ORDER BY s.share_id');
             $q->execute(['i' => $paymentIntentId->value]);
 
+            $payerRef = null;
+            if ($row['payer_account_id'] !== null) {
+                $payerRef = $this->payers?->referenceFor($tx, Id::of(IdType::PayerAccount, $row['payer_account_id']))
+                    ?? throw ContractViolation::validation('The payer account is no longer linked; make a new intent.');
+            }
+
             return [$this->intent($tx, $paymentIntentId), array_map(static fn (array $s): array => ['provider_code' => (string) $s['provider_code'],
-                'amount' => Money::of((int) $s['amount'], $s['currency']), 'hold' => (bool) $s['hold']], $q->fetchAll(\PDO::FETCH_ASSOC))];
+                'amount' => Money::of((int) $s['amount'], $s['currency']), 'hold' => (bool) $s['hold']], $q->fetchAll(\PDO::FETCH_ASSOC)), $payerRef];
         });
         $adapter = $this->adapter($intent['provider'], $shares !== []);
-        if ($adapter instanceof SplitAdapter && $shares !== []) {
+        if ($payerRef !== null && $adapter instanceof PayerAccountAdapter) {
+            // P4: the provider asks the payer to approve on their own channel; there is no page to send them to.
+            [$reference, $redirect] = [$adapter->collectFrom($intent, $payerRef, $shares), null];
+        } elseif ($payerRef !== null) {
+            throw ContractViolation::validation("{$intent['provider']} does not collect from payer accounts.");
+        } elseif ($adapter instanceof SplitAdapter && $shares !== []) {
             $session = $adapter->splitCheckout($intent, $shares, $payer);
             [$reference, $redirect] = [$session->providerReference, $session->redirectUrl];
         } elseif ($adapter instanceof RedirectCheckout) {
@@ -329,7 +353,8 @@ final class SplitCollections implements SplitCollectionsPort
             'mode' => $r['mode'], 'status' => $r['status'], 'settlement_status' => $r['settlement_status'], 'created_at' => self::ts($r['created_at']),
             'expires_at' => $r['expires_at'] === null ? null : self::ts($r['expires_at']), 'provider_fee' => null,
             'service_ref' => $r['service_ref_type'] === null ? null : ['ref_type' => $r['service_ref_type'], 'ref_id' => $r['service_ref_id']],
-            'split' => $r['split'] === null ? null : self::plan(json_decode((string) $r['split'], true, 16, JSON_THROW_ON_ERROR))];
+            'split' => $r['split'] === null ? null : self::plan(json_decode((string) $r['split'], true, 16, JSON_THROW_ON_ERROR)),
+            'payer_account_id' => $r['payer_account_id'] ?? null];
     }
 
     /** A split plan in contract key order (jsonb keeps its own). @param array<string, mixed> $p @return array<string, mixed> */

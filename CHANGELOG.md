@@ -2,6 +2,19 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Linked payer accounts (D75, amendment v12.1.40, contracts `325ea72`, `payment` 0.6.0).** Module 0.3.0.
+  - Migration 0016: `ecommerce_payer_accounts` (payer-account.v1, one linked account per PERSONA and provider, the
+    provider's reference kept only while linked), and an intent's `payer_account_id`, fixed once made.
+  - `Payment\PayerAccounts` implements the port: startLink, completeLink (from the provider's API), linked, balance
+    (read live and audited without the amount, never stored), unlink and options. Only the PERSON, never a service or
+    an agent; Policy CREATE, READ and UPDATE on `payer_account`, sensitive.
+  - `PayerAccountAdapter`: link, link status, balance, collect by push, unlink. `SplitCollections` takes the payer
+    account on `createIntent()` and collects from it in `startCollection()` with no redirect.
+  - `TestProvider` declares `payer_accounts`: test wallets with a test balance kept only in the test provider,
+    debited by an approved collection (or failing when short), credited by its refund; `approveLink()`,
+    `refuseLink()` and `topUp()` for an application's test page.
+  - The eraser unlinks a PERSONA's payer accounts and clears their references. 142/142 on PostgreSQL 16.
+
 - **The test provider gives a page for platform-only collections (D59).** `TestProvider` now implements
   `RedirectCheckout`, as `PaystackAdapter` does. A collection with no shares gets
   `TestProvider::CHECKOUT_URL` plus its reference, like a split checkout, instead of no `redirect_url`. Before, an

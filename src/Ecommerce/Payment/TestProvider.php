@@ -18,8 +18,13 @@ use SiloKit\Contracts\Money\Money;
  *
  * Payouts (D58): to a payee account's payout code. Accepted payouts answer `$payoutResult` when read; every call is
  * counted in `$payoutCalls`, so tests can see a payout is never sent twice.
+ *
+ * Payer accounts (D75): a test wallet per link, with a test balance kept here only. The payer approves the link on a
+ * page the application stands in (`approveLink()`), and approves a collection from it (`pay()`), which debits the test
+ * balance or fails when it is short; a refund of that collection credits it back. `topUp()` is the test provider's own
+ * top-up. Nothing outside this class ever holds the balance.
  */
-final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter, RedirectCheckout
+final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter, RedirectCheckout, PayerAccountAdapter
 {
     public const NAME = 'silokit_test';
     private const WINDOW = 300;
@@ -41,6 +46,14 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
     public string $payoutResult = 'succeeded';
     /** @var list<string> every payout reference startPayout was called with, in order */
     public array $payoutCalls = [];
+    /** @var array<string, array{status: string, ref: string|null, display: string|null}> link reference => link */
+    public array $links = [];
+    /** @var array<string, array{minor: int, currency: string, linked: bool}> account reference => test wallet */
+    public array $wallets = [];
+    /** @var array<string, string> collection reference => the account reference it is collected from */
+    public array $collectedFrom = [];
+    /** The page a payer links a test wallet on: nobody serves it; an application stands its own test page in. */
+    public const LINK_URL = 'https://wallet.test.silokit.invalid/link/';
 
     public function __construct(private readonly ?string $stateFile = null)
     {
@@ -72,6 +85,9 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
             'unknown_outcome_recovery' => 'read collection status by provider reference; never retry a collection blindly',
             'split_collection' => ['supported' => true, 'max_payees' => 5, 'hold_and_release' => 'api', 'refund_from_settled_share' => 'platform_balance'],
             'payout' => ['supported' => true, 'needs_recipient' => true],
+            'payer_accounts' => ['supported' => true, 'link' => 'redirect', 'balance_read' => true, 'collect' => 'push',
+                'top_up' => ['instructions' => 'Test mode: top up the test wallet on the test provider\'s page.'],
+                'cash_out' => ['instructions' => 'Test mode: cash out of the test wallet on the test provider\'s page.']],
         ];
     }
 
@@ -193,6 +209,10 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
             return new ProviderOutcome('refused', null, 'invalid_request');
         }
         $this->refunds[$refundReference] = 'succeeded';
+        $from = $this->collectedFrom[$collectionReference] ?? null;
+        if ($from !== null && isset($this->wallets[$from])) {
+            $this->wallets[$from]['minor'] += $amount->minor;
+        }
         foreach ($this->shares[$collectionReference] ?? [] as $code => $share) {
             if ($share['status'] === 'held' && $amount->minor >= $share['amount']) {
                 $this->shares[$collectionReference][$code]['status'] = 'reversed';
@@ -250,12 +270,112 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
         $this->save();
     }
 
-    /** Development and tests: the payer paid a collection in full. */
+    /**
+     * Development and tests: the payer paid a collection in full. From a test wallet (D75), the payer approved the
+     * push: the balance is debited, or the collection fails when the balance is short or the wallet is unlinked.
+     */
     public function pay(string $providerReference, Money $amount, string $at): void
     {
         $this->load();
         $pending = $this->collections[$providerReference] ?? throw new \InvalidArgumentException('No such test collection.');
+        $from = $this->collectedFrom[$providerReference] ?? null;
+        if ($from !== null) {
+            $w = $this->wallets[$from] ?? null;
+            if ($w === null || !$w['linked'] || $w['currency'] !== $amount->currency->code || $w['minor'] < $amount->minor) {
+                $this->collections[$providerReference] = new ProviderStatus('failed', $pending->providerAccountId, $providerReference, null, null, false);
+                $this->save();
+
+                return;
+            }
+            $this->wallets[$from]['minor'] -= $amount->minor;
+        }
         $this->collections[$providerReference] = new ProviderStatus('collected', $pending->providerAccountId, $providerReference, $amount, $at, true);
+        $this->save();
+    }
+
+    // ---------------------------------------------------------------- payer accounts (D75)
+
+    public function startLink(string $providerAccountId, string $reference, string $returnUrl): CheckoutSession
+    {
+        $this->load();
+        $link = 'test_link_' . bin2hex(random_bytes(8));
+        $this->links[$link] = ['status' => 'pending', 'ref' => null, 'display' => null];
+        $this->save();
+
+        return new CheckoutSession($link, self::LINK_URL . $link . '?return=' . rawurlencode($returnUrl));
+    }
+
+    public function linkStatus(string $providerAccountId, string $linkReference): PayerLinkResult
+    {
+        $this->load();
+        $l = $this->links[$linkReference] ?? null;
+        if ($this->unreachable || $l === null) {
+            return new PayerLinkResult('unknown', null, null);
+        }
+
+        return new PayerLinkResult($l['status'], $l['ref'], $l['display']);
+    }
+
+    public function balance(string $providerAccountId, string $providerRef): ?Money
+    {
+        $this->load();
+        $w = $this->wallets[$providerRef] ?? null;
+        if ($this->unreachable || $w === null || !$w['linked']) {
+            return null;
+        }
+
+        return Money::of($w['minor'], $w['currency']);
+    }
+
+    public function collectFrom(array $intent, string $providerRef, array $shares): string
+    {
+        $reference = $this->startCollection($intent);
+        $this->load();
+        $this->collectedFrom[$reference] = $providerRef;
+        foreach ($shares as $s) {
+            $this->shares[$reference][$s['provider_code']] = ['amount' => $s['amount']->minor, 'currency' => $s['amount']->currency->code,
+                'status' => $s['hold'] ? 'held' : 'settling'];
+        }
+        $this->save();
+
+        return $reference;
+    }
+
+    public function unlink(string $providerAccountId, string $providerRef): void
+    {
+        $this->load();
+        if (isset($this->wallets[$providerRef])) {
+            $this->wallets[$providerRef]['linked'] = false;
+            $this->save();
+        }
+    }
+
+    /** Development and tests: the payer approved the link on the provider's page; a test wallet with this balance. */
+    public function approveLink(string $linkReference, Money $balance, string $last4 = '4521'): void
+    {
+        $this->load();
+        $this->links[$linkReference] ?? throw new \InvalidArgumentException('No such test link.');
+        $ref = 'TEST_WAL_' . strtoupper(bin2hex(random_bytes(6)));
+        $this->links[$linkReference] = ['status' => 'linked', 'ref' => $ref, 'display' => 'Test wallet •••' . substr($last4, -4)];
+        $this->wallets[$ref] = ['minor' => $balance->minor, 'currency' => $balance->currency->code, 'linked' => true];
+        $this->save();
+    }
+
+    /** Development and tests: the payer refused the link on the provider's page. */
+    public function refuseLink(string $linkReference): void
+    {
+        $this->load();
+        $this->links[$linkReference] ?? throw new \InvalidArgumentException('No such test link.');
+        $this->links[$linkReference] = ['status' => 'refused', 'ref' => null, 'display' => null];
+        $this->save();
+    }
+
+    /** Development and tests: the payer topped the test wallet up at the test provider (P6: never through SiloKit). */
+    public function topUp(string $providerRef, Money $amount): void
+    {
+        $this->load();
+        $this->wallets[$providerRef] ?? throw new \InvalidArgumentException('No such test wallet.');
+        $this->wallets[$providerRef]['minor'] += $amount->minor;
         $this->save();
     }
 
@@ -282,6 +402,9 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
         $this->refunds = $state['refunds'] ?? [];
         $this->payouts = $state['payouts'] ?? [];
         $this->payoutCalls = $state['payout_calls'] ?? [];
+        $this->links = $state['links'] ?? [];
+        $this->wallets = $state['wallets'] ?? [];
+        $this->collectedFrom = $state['collected_from'] ?? [];
     }
 
     private function save(): void
@@ -296,7 +419,8 @@ final class TestProvider implements ProviderAdapter, SplitAdapter, PayoutAdapter
         }
         is_dir(\dirname($this->stateFile)) || mkdir(\dirname($this->stateFile), 0775, true);
         file_put_contents($this->stateFile, json_encode(['collections' => $collections, 'shares' => $this->shares, 'refunds' => $this->refunds,
-            'payouts' => $this->payouts, 'payout_calls' => $this->payoutCalls],
+            'payouts' => $this->payouts, 'payout_calls' => $this->payoutCalls, 'links' => $this->links, 'wallets' => $this->wallets,
+            'collected_from' => $this->collectedFrom],
             JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT), LOCK_EX);
     }
 
